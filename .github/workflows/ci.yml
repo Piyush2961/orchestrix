@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON: "3.12"
+  FORCE_COLOR: "1"
+  COLUMNS: "120"
+
+jobs:
+  lint:
+    name: Lint (ruff, mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true }
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - name: mypy as Windows sees it
+        run: uv run mypy --platform win32 src
+
+  test-linux:
+    name: Tests (Linux, Redis/Mongo/Postgres)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true }
+      - run: uv sync --locked
+      # Integration fixtures start redis/mongo/postgres themselves with testcontainers.
+      - run: uv run pytest -q --junitxml=reports/pytest-linux.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: pytest-linux, path: reports/ }
+
+  compose-smoke:
+    name: docker compose up + smoke suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write        # orx run --github posts a commit status
+      pull-requests: write   # ...and a summary comment on PRs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true }
+      - run: uv sync --locked --no-dev
+      - name: Build images and start the stack
+        run: docker compose up -d --build --wait
+      - run: uv run orx workers
+      - name: Run the smoke suite through the controller
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # --github only where the token may write (not on PRs from forks)
+          github=""
+          if [ "${{ github.event_name }}" = "push" ] || \
+             [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ]; then
+            github="--github"
+          fi
+          uv run orx run examples/suites/ci_smoke.yaml -v $github \
+            --junit reports/junit.xml --html reports/run.html --markdown "$GITHUB_STEP_SUMMARY"
+      - name: History is in Postgres
+        run: uv run orx history runs
+      - name: Controller and worker logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: smoke-report, path: reports/ }
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  windows:
+    name: Windows worker (ONNX Runtime + DirectML)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: true }
+      - run: uv sync --locked
+      - name: Unit tests
+        run: uv run pytest -q -m "not integration" --junitxml=reports/pytest-windows.xml
+      - name: Execution providers on this machine
+        run: uv run orx info
+      - name: ONNX benchmarks (CPU + DirectML), in-process
+        shell: bash
+        run: |
+          uv run orx run examples/suites/onnx_benchmark.yaml --local -v \
+            --junit reports/onnx-junit.xml --html reports/onnx.html --markdown "$GITHUB_STEP_SUMMARY"
+      - name: Start Redis (Memurai, Redis-compatible for Windows)
+        run: choco install memurai-developer -y --no-progress
+      - name: Distributed run on a native Windows worker
+        shell: bash
+        run: |
+          uv run orx controller > reports/controller.log 2>&1 &
+          uv run orx worker --id win-1 --auto-tags > reports/worker.log 2>&1 &
+          for i in $(seq 60); do curl -sf localhost:8000/health && break; sleep 1; done
+          for i in $(seq 60); do uv run orx workers | grep -q win-1 && break; sleep 1; done
+          uv run orx workers
+          uv run orx run examples/suites/onnx_benchmark.yaml -v --junit reports/onnx-distributed.xml
+          uv run orx history bench tiny_cnn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows, path: reports/ }

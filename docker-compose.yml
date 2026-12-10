@@ -1,0 +1,95 @@
+# Orchestrix, the whole system on one machine:
+#
+#   docker compose up -d --build --wait     # redis, mongo, postgres, controller, 2 workers
+#   uv run orx run examples/suites/ci_smoke.yaml        # or: docker compose run --rm cli ...
+#   open http://localhost:8000/docs
+#   docker compose down -v
+#
+# The controller is published on localhost:8000 (ORX_PORT to change it), so a host `orx`
+# with the default ORX_CONTROLLER_URL talks to it directly.
+
+x-orx-env: &orx-env
+  ORX_REDIS_URL: redis://redis:6379/0
+  ORX_CONTROLLER_URL: http://controller:8000
+
+x-worker: &worker
+  build: { context: ., target: worker }
+  image: orchestrix-worker:local
+  environment:
+    <<: *orx-env
+    ORX_WORKER_CONCURRENCY: "2"
+  depends_on:
+    redis: { condition: service_healthy }
+  stop_grace_period: 40s  # workers drain in-flight tasks on SIGTERM (ORX_SHUTDOWN_TIMEOUT_S=30)
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  mongo:
+    image: mongo:7
+    volumes: [mongo-data:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: orx
+      POSTGRES_PASSWORD: orx  # local demo only; override for anything real
+      POSTGRES_DB: orchestrix
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orx -d orchestrix"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  controller:
+    build: { context: ., target: controller }
+    image: orchestrix-controller:local
+    environment:
+      <<: *orx-env
+      ORX_SQL_URL: postgresql://orx:orx@postgres:5432/orchestrix
+      ORX_MONGO_URL: mongodb://mongo:27017
+      ORX_PUBLIC_URL: http://localhost:${ORX_PORT:-8000}
+    ports: ["${ORX_PORT:-8000}:8000"]
+    depends_on:
+      redis: { condition: service_healthy }
+      mongo: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker-1:
+    <<: *worker
+    command: ["orx", "worker", "--id", "worker-1", "--auto-tags"]
+
+  worker-2:
+    <<: *worker
+    command: ["orx", "worker", "--id", "worker-2", "--auto-tags"]
+
+  # A client container, for machines without Python: `docker compose run --rm cli run ...`
+  cli:
+    image: orchestrix-worker:local
+    entrypoint: ["orx"]
+    environment: *orx-env
+    working_dir: /app
+    user: "${ORX_UID:-10001}"  # set to your uid (id -u) so ./reports is writable
+    volumes: ["./reports:/app/reports"]
+    profiles: [tools]
+
+volumes:
+  redis-data:
+  mongo-data:
+  postgres-data:

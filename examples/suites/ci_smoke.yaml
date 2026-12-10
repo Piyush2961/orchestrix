@@ -1,0 +1,37 @@
+# End-to-end smoke test for the docker-compose stack (CI runs this on every push).
+#
+#   docker compose up -d --build --wait
+#   uv run orx run examples/suites/ci_smoke.yaml --junit reports/junit.xml --html reports/run.html
+#
+# Exercises every layer: controller -> Redis Streams -> both workers -> each built-in plugin
+# that needs no extra tooling -> Postgres/Mongo storage -> reports.
+name: ci-smoke
+sharding: by_task
+defaults: { timeout_s: 120, max_retries: 1 }
+tasks:
+  - name: hello
+    plugin: shell
+    params: { command: ["python", "-c", "print('hello from orchestrix')"] }
+
+  - name: fan-out
+    plugin: shell
+    repeat: 6
+    params: { command: ["python", "-c", "import time, socket; time.sleep(0.5); print(socket.gethostname())"] }
+
+  - name: controller-health
+    plugin: http_check
+    params:
+      url: http://controller:8000/health   # the compose service name, as workers see it
+      expect_status: 200
+      expect_json: { status: ok, queue: true }
+      max_latency_ms: 2000
+
+  - name: tiny_cnn-cpu
+    plugin: onnx_benchmark
+    params:
+      model_path: examples/models/tiny_cnn.onnx
+      providers: [cpu]
+      warmup: 5
+      iterations: 50
+      batch_sizes: [1, 4]
+      max_p95_ms: 500   # shared CI runners are slow and noisy; this catches gross regressions

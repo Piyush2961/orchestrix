@@ -1,27 +1,183 @@
 # Orchestrix
 
-Distributed, plugin-based Python automation framework: splits automation jobs (tests, scripts,
-ONNX Runtime benchmarks) across worker machines, runs them in parallel with retries and timeouts,
-stores results in MongoDB and SQL, and publishes reports to Jenkins and GitHub.
+[![CI](https://github.com/Piyush2961/orchestrix/actions/workflows/ci.yml/badge.svg)](https://github.com/Piyush2961/orchestrix/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+![Linux | Windows | macOS](https://img.shields.io/badge/platform-linux%20%7C%20windows%20%7C%20macos-lightgrey)
 
-> Status: **Phase 8**: ONNX Runtime benchmark plugin (CPU, DirectML, CUDA, CoreML, ...) with
-> a p95 regression gate, `http_check` plugin and Windows/DirectML workers, on top of the
-> Phase 7 reporters, Phase 6 MongoDB/SQL storage, the Phase 5 controller and CLI, Phase 4 fault
-> tolerance, Phase 3 Redis Streams workers and the Phase 2 plugin system.
+Orchestrix is a distributed, plugin-based Python automation framework. It splits automation
+jobs (test suites, scripts, HTTP checks, ONNX Runtime benchmarks) across worker machines and
+runs them in parallel with timeouts, retries and crash recovery. Results go to MongoDB and SQL,
+and reports go to Jenkins (JUnit), GitHub (commit statuses, PR comments) and HTML.
 
-## Quickstart
+![demo: orx run through the controller on two workers, a p95 regression gate failing the run, and the latency history](docs/images/demo.gif)
+
+- **Distributed:** a FastAPI controller plans each run onto Redis Streams. Any number of
+  workers on Linux, Windows or macOS pull tasks from it. Tags route work to the right machines,
+  for example DirectML tasks only to Windows GPU boxes.
+- **Fault tolerant:**
+  - At-least-once delivery, with idempotent result handling.
+  - Heartbeats and lease renewal; tasks from dead workers are reclaimed with `XAUTOCLAIM`.
+  - Exponential backoff with jitter.
+  - Poison-message dead-lettering.
+  - Every task runs in its own child process and is killed as a whole process tree on timeout.
+- **Pluggable:** plugins are typed `BasePlugin[Params]` classes discovered through Python entry
+  points. Built in: `shell`, `pytest`, `http_check` and `onnx_benchmark`. The ONNX plugin
+  reports p50/p95/p99 latency per execution provider (CPU, DirectML, CUDA, CoreML, …) and has a
+  p95 regression gate.
+- **Remembers:** run, task and benchmark history lives in SQL (SQLite or PostgreSQL, with
+  Alembic migrations), with flaky-test detection and latency trends. Raw attempts and logs live
+  in MongoDB.
+- **CI-native:** `orx run` exits non-zero on failure. It writes JUnit, HTML and Markdown
+  reports and posts GitHub statuses. The repo ships a `docker-compose.yml`, a `Jenkinsfile` and
+  GitHub Actions (Linux plus a native Windows worker).
+
+## Five-minute quickstart
+
+You need Docker with Compose v2. Nothing else: no Python and no Redis on the host.
+
+```bash
+git clone https://github.com/Piyush2961/orchestrix.git && cd orchestrix
+docker compose up -d --build --wait          # redis, mongo, postgres, controller, 2 workers (~2 min first time)
+docker compose run --rm cli workers          # the two live workers
+docker compose run --rm cli run examples/suites/ci_smoke.yaml
+docker compose run --rm cli run examples/suites/onnx_regression_gate.yaml   # exits 1: the gate trips
+docker compose run --rm cli history bench tiny_cnn                          # latency history (Postgres)
+```
+
+Then open:
+
+- <http://localhost:8000/docs> for the API.
+- <http://localhost:8000/runs/RUN_ID/report.html>, using a run id printed above, for the HTML
+  report.
+
+`docker compose down -v` removes everything.
+
+With [uv](https://docs.astral.sh/uv/) you can drive the same stack from the host, or run
+without any infrastructure:
 
 ```bash
 uv sync
-uv run orx plugins                                       # list installed plugins
-uv run orx info                                          # OS, CPU, ONNX Runtime providers
-uv run orx validate examples/suites/smoke.yaml           # check suite + plugin params
-uv run orx run examples/suites/smoke.yaml --local -j 4   # run in-process, 4 at a time
-uv run pytest && uv run mypy && uv run ruff check .
+uv run orx run examples/suites/ci_smoke.yaml --junit reports/junit.xml --html reports/run.html
+uv run orx run examples/suites/smoke.yaml --local -j 4    # in-process: no controller, no Redis
+uv run orx info                                           # OS, CPU, ONNX Runtime providers
+uv run pytest && uv run mypy && uv run ruff check .       # 280+ tests; Redis/Mongo/Postgres via testcontainers
 ```
 
-`orx run` exits `0` when every task passed or was skipped and `1` otherwise, so it can gate CI.
-Add `-v` to print the output tail of non-passing tasks.
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph clients[Clients]
+        CLI["orx CLI<br/>(laptop, Jenkins, GitHub Actions)"]
+    end
+
+    subgraph control[Controller · FastAPI]
+        API[REST API] --> Planner["Planner<br/>(by_task · round_robin · by_tag)"]
+        API --> Tracker["RunTracker<br/>state machine"]
+        Tracker --> Bus(("EventBus"))
+        Bus --> Reporters["Reporters<br/>JUnit · HTML · Markdown · GitHub"]
+    end
+
+    subgraph redis[Redis Streams]
+        Tasks[["orx:tasks<br/>orx:tasks:&lt;tag&gt;"]]
+        Results[["orx:results:&lt;run&gt;"]]
+        Delayed[("orx:delayed<br/>retries")]
+        HB[("orx:hb:&lt;worker&gt;<br/>heartbeats")]
+    end
+
+    subgraph workers[Workers · Linux / Windows / macOS]
+        W1["worker (linux)"]
+        W2["worker (windows, directml)"]
+        Child["child process per task<br/>shell · pytest · http_check · onnx_benchmark"]
+    end
+
+    subgraph storage[Storage]
+        PG[("PostgreSQL / SQLite<br/>runs · tasks · benchmarks")]
+        Mongo[("MongoDB<br/>attempts · logs")]
+    end
+
+    CLI -- "HTTP: submit, follow, history" --> API
+    Planner -- XADD --> Tasks
+    Tasks -- "XREADGROUP (consumer group)" --> W1 & W2
+    W1 & W2 --> Child
+    W1 & W2 -- "XADD result, then XACK" --> Results
+    W1 & W2 -. "retry with backoff" .-> Delayed
+    W1 & W2 -. heartbeat .-> HB
+    Results -- follow --> Tracker
+    Tracker -- "idempotent upserts" --> PG & Mongo
+```
+
+One run, end to end:
+
+1. `orx run suite.yaml` posts the suite to the controller.
+2. The controller validates the suite and every task's plugin params, plans the order and
+   routing, and `XADD`s one message per task.
+3. Workers in the `orx-workers` consumer group each take a task when they have a free slot.
+   Each task runs in a child process; the worker publishes the result and then acknowledges the
+   message.
+4. The controller's run tracker folds results into the run's state. It writes the results to
+   SQL and Mongo and emits events, which drive the reporters.
+5. The CLI follows the run over HTTP and exits `0`, `1` (a task failed) or `2` (infrastructure
+   problem).
+
+The CLI never needs Redis or database credentials. Workers need only Redis.
+
+## Design decisions
+
+| Decision | Why |
+|---|---|
+| **Redis Streams with consumer groups, not Celery or RQ** | The fault-tolerance semantics are the point of the project, so they are explicit and testable rather than hidden in a framework. A consumer group gives exactly one consumer per message. The Pending Entries List and `XAUTOCLAIM` give crash recovery. A Lua script makes "schedule the retry, then ack the attempt" atomic. |
+| **At-least-once delivery plus idempotency, not exactly-once** | Exactly-once delivery doesn't exist across a network. Instead every result carries `(task_id, attempt, final)`. The controller settles each task on its first final result, and both stores use insert-if-absent upserts, so duplicates are harmless. |
+| **Leases renewed by heartbeat** | A fixed visibility timeout forces a bad choice: either long tasks get stolen, or recovery from a dead worker is slow. Renewing the lease of each in-flight message on every heartbeat means a live worker is never robbed, however long its task runs. |
+| **One child process per task** | A plugin that segfaults, leaks memory or hangs only kills its child. The worker kills the whole process tree on timeout (a process group on POSIX, `taskkill /T` on Windows). This costs about 100 ms per task, which is cheap next to a test suite or a benchmark. |
+| **Controller is the only writer to the databases** | Workers stay simple and need only Redis credentials. Storage outages don't stall runs: storage keeps its own cursor on the results stream and catches up. |
+| **SQL and MongoDB, not one store** | Run history, flaky detection (a `ROW_NUMBER()` window function) and benchmark trends are relational queries. Plugin output is schema-less: arbitrary metrics, labels and logs. Each store does what it is good at, behind repository interfaces. |
+| **Template Method plugins with pydantic params, discovered through entry points** | Validation, lifecycle and error handling live in one place, and a plugin only writes `run()`. Bad params are rejected at submit time for every task at once, not halfway through a run. A third-party package adds a plugin with no change to Orchestrix. |
+| **Observer `EventBus` for reporting** | The local runner, the worker and the controller publish the same four events. Reporters subscribe without knowing who runs the suite, and a failing reporter never fails the run. |
+| **Strategy pattern for sharding, never "pin to worker X"** | A message pinned to a dead worker's private queue would never be delivered, so nothing would reclaim it. Routing is by capability tag instead: OS and ONNX accelerator, detected by `--auto-tags`. |
+| **A benchmark errors rather than silently changing provider** | If DirectML is requested but can't initialise, ONNX Runtime quietly runs on the CPU. Orchestrix reports that as an error, unless `allow_fallback` is set, so a CPU number is never recorded as a GPU one. |
+| **Cross-platform from day one** | No `fork` and no POSIX-only signals. CI runs the unit tests and a real distributed run on a native Windows worker. That is how the cp1252 console crash and the silent DirectML fallback were found and fixed. |
+
+## Docker and CI
+
+| File | What it does |
+|---|---|
+| `Dockerfile` | Builds two targets, `controller` and `worker`. Dependencies are resolved by uv from `uv.lock` in a build stage and copied as a venv into `python:3.12-slim`. Runs as non-root (uid 10001) with healthchecks. The worker adds the `onnx` extra and the example models. Also builds with the classic, non-BuildKit builder. |
+| `docker-compose.yml` | Runs redis, mongo, postgres, the controller (on `:8000`, `ORX_PORT` to change), the `worker` service with 2 replicas (`--scale worker=N`), and a `cli` service for running `orx` inside the network. |
+| `.github/workflows/ci.yml` | Four jobs. **lint**: ruff, plus mypy strict for Linux and for Windows. **test-linux**: every test, with Redis, Mongo and Postgres through testcontainers. **compose-smoke**: `docker compose up`, then the smoke suite through the controller, with the Markdown summary in the job summary and an `orchestrix/ci-smoke` commit status. **windows**: unit tests, ONNX Runtime with DirectML in-process, then a controller and a native Windows worker running a distributed suite. |
+| `Jenkinsfile` | A declarative pipeline: Checkout → Setup (uv) → Lint → Unit tests → Build images → Stack up → Smoke suite. Afterwards it publishes JUnit (`reports/*.xml`), archives the HTML report and compose logs, and always runs `compose down -v`. The smoke suite runs in the compose network, so it works on bare agents and on containerised ones. |
+
+The Jenkins test trend comes from the JUnit reports: the unit tests plus the Orchestrix smoke
+run.
+
+![Jenkins test result trend](docs/images/jenkins-test-trend.png)
+
+The HTML report, as `--html` writes it and the controller serves it at
+`/runs/<id>/report.html`:
+
+![HTML report of a run with a failed regression gate](docs/images/html-report.png)
+
+## Project layout
+
+```text
+src/orchestrix/
+  cli.py                 orx: run, status, report, cancel, controller, worker, workers, history, db, info
+  models.py              Suite / TaskSpec / TaskResult (pydantic v2, the wire format)
+  controller/            FastAPI app, planner strategies, run tracker (state machine), run store
+  queue/                 TaskQueue interface: Redis Streams + in-memory implementations
+  worker/                agent (leases, reclaim, retries, shutdown), subprocess executor, capabilities
+  plugins/               BasePlugin template, entry-point registry, shell/pytest/http_check/onnx_benchmark
+  storage/               SQL repositories + Alembic migrations, Mongo sink, benchmark extraction
+  reporters/             console, JUnit, HTML (Jinja2), Markdown, GitHub
+  events.py              EventBus + run events
+examples/suites/         ready-to-run suites (smoke, distributed, chaos, ONNX, CI)
+examples/models/         tiny_cnn.onnx and the script that generates it reproducibly
+tests/unit, tests/integration
+```
+
+---
+
+The sections below are the detailed reference.
 
 ## Distributed run (controller + workers)
 
@@ -137,7 +293,7 @@ uv run orx controller                     # applies migrations at start-up (ORX_
 uv run orx history runs --suite nightly   # stored runs                       (SQL)
 uv run orx history task nightly unit[2]   # one task across runs              (SQL)
 uv run orx history flaky --window 20      # flaky tasks                       (SQL)
-uv run orx history bench squeezenet -p DmlExecutionProvider -b 1   # p50/p95 trend (SQL)
+uv run orx history bench tiny_cnn -p directml -b 1   # p50/p95 trend (SQL)
 uv run orx attempts <run_id>              # every attempt, retries included   (Mongo)
 uv run orx logs <run_id> unit[2] -a 0     # an attempt's output               (Mongo)
 uv run orx db upgrade | current | downgrade <rev>   # migrations, without the controller
@@ -165,7 +321,7 @@ How it stays correct:
   change as the cause.
 - **Benchmarks.** A result whose metrics include `p50_ms` / `p95_ms` (optionally per batch size:
   `bs8.p95_ms`) becomes `benchmarks` rows; model and provider come from the result's `labels`
-  (`model`, `provider`) or the task params. This is what the Phase 8 ONNX plugin reports.
+  (`model`, `provider`) or the task params. This is what the ONNX plugin reports.
 
 Migrations live in `src/orchestrix/storage/migrations` (shipped in the package, so an installed
 controller can migrate). After changing a model: `uv run alembic revision --autogenerate -m
@@ -305,14 +461,18 @@ isn't longer than the heartbeat interval.
 `ORX_EXTRA_PLUGINS='["my_module:MyPlugin"]'` loads plugins that aren't packaged with an entry
 point (handy while developing one).
 
-## Local infrastructure (macOS)
+## Local infrastructure without Docker Compose
 
-Distributed runs need Redis; integration tests and docker-compose need a Docker engine.
+`docker compose up` is all you need. To run the pieces natively instead (macOS shown):
 
 ```bash
 brew install redis && brew services start redis     # redis://localhost:6379
-brew install colima docker docker-compose && colima start
+brew install colima docker docker-compose && colima start   # for integration tests (testcontainers)
 docker run -d --name orx-mongo -p 27017:27017 mongo:7            # optional: Mongo storage
 docker run -d --name orx-pg -p 5432:5432 -e POSTGRES_USER=orx -e POSTGRES_PASSWORD=orx \
   postgres:16-alpine                                               # optional: SQL on Postgres
+uv run orx controller & uv run orx worker --id w1 & uv run orx worker --id w2 &
 ```
+
+The demo GIF is recorded with [VHS](https://github.com/charmbracelet/vhs): `vhs docs/demo.tape`
+with the compose stack running.

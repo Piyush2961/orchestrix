@@ -4,8 +4,9 @@ Distributed, plugin-based Python automation framework: splits automation jobs (t
 ONNX Runtime benchmarks) across worker machines, runs them in parallel with retries and timeouts,
 stores results in MongoDB and SQL, and publishes reports to Jenkins and GitHub.
 
-> Status: **Phase 3** (Redis Streams queue, distributed workers with process isolation and
-> timeouts, on top of the Phase 2 plugin system and local runner).
+> Status: **Phase 4**: fault tolerance (heartbeats, leases and reclaiming, retries with
+> backoff, graceful shutdown), on top of the Phase 3 Redis Streams workers and the Phase 2
+> plugin system.
 
 ## Quickstart
 
@@ -38,12 +39,28 @@ How it works:
    plugin crash, leak or hang can't take the worker down. The child's whole process tree is
    killed `timeout_s + ORX_KILL_GRACE_S` after it starts.
 4. The worker publishes the result, *then* `XACK`s. If it dies before acking, the message stays
-   in the Pending Entries List (recovered by the Phase 4 reaper). Unparseable messages go to
-   `orx:dead`.
+   in the Pending Entries List and another worker reclaims it (below). Unparseable messages go
+   to `orx:dead`.
 5. Ctrl+C / SIGTERM stops taking new tasks and finishes in-flight ones; press again to force.
 
-Retries with backoff, heartbeats, `XAUTOCLAIM` recovery and the HTTP controller arrive in
-Phases 4 and 5.
+`orx workers` lists the workers with a live heartbeat. The HTTP controller arrives in Phase 5.
+
+### Fault tolerance
+
+| Mechanism | How |
+|---|---|
+| Heartbeat | Every `ORX_HEARTBEAT_INTERVAL_S` (5 s) a worker sets `orx:hb:<id>` with a `ORX_HEARTBEAT_TTL_S` (15 s) expiry. A clean shutdown deletes it. |
+| Leases | On the same tick the worker resets the PEL idle time of each message it is running (`XCLAIM … JUSTID`, in a Lua script that first checks it still owns the message). A long task on a live worker therefore never looks abandoned, however long its `timeout_s`. |
+| Reaper | Every worker, whenever it has a free slot, runs `XAUTOCLAIM` for messages idle longer than `ORX_RECLAIM_GRACE_S` (30 s). Those belong to dead workers, and it runs them itself as the same attempt. There's no central reaper to keep alive. |
+| Poison tasks | A message handed out more than `ORX_MAX_DELIVERIES` (3) times keeps killing its workers. It gets a final `error` result and goes to `orx:dead` instead of taking down the fleet. |
+| Retries | `error` and `timeout` (not `failed`) are retried up to `max_retries`. The worker publishes the attempt with `final: false`, then one Lua script `ZADD`s the next attempt to `orx:delayed`, due after `min(ORX_RETRY_MAX_DELAY_S, ORX_RETRY_BASE_S * 2**attempt)` plus up to `ORX_RETRY_JITTER` × that, and `XACK`s the failed one. Workers move due retries back onto their stream. The scripts use Redis's clock, so worker clocks needn't agree. |
+| Idempotency | Delivery is at-least-once, so an attempt can run twice (a worker presumed dead was only slow). Results carry `(task_id, attempt, final)`; `orx run` settles each task on its first final result and ignores the rest. A duplicate retry of the same attempt is the same `orx:delayed` member, so it's scheduled once. |
+| Graceful shutdown | SIGTERM stops intake. In-flight tasks get `ORX_SHUTDOWN_TIMEOUT_S` (30 s) to finish, with leases renewed meanwhile. Whatever is still running is then killed (whole process tree) and left pending for another worker. |
+
+Try it: start two workers, `orx run examples/suites/chaos_demo.yaml`, then `kill -9` one worker
+mid-run. All 8 tasks still pass; the survivor logs `reclaimed task … (delivery #2)`. With
+default settings recovery takes about 30 s. Set `ORX_HEARTBEAT_INTERVAL_S=1 ORX_HEARTBEAT_TTL_S=3
+ORX_RECLAIM_GRACE_S=4` on the workers to see it in a few seconds.
 
 ## Plugins
 
@@ -86,7 +103,9 @@ command that spawned children can't hang the runner.
 
 All settings come from environment variables prefixed with `ORX_` (or a `.env` file), e.g.
 `ORX_REDIS_URL`, `ORX_REDIS_PREFIX` (default `orx`), `ORX_WORKER_CONCURRENCY`,
-`ORX_KILL_GRACE_S`, `ORX_MONGO_URL`. See `src/orchestrix/config.py`.
+`ORX_KILL_GRACE_S`, the liveness and retry settings in the table above, `ORX_MONGO_URL`. See
+`src/orchestrix/config.py`. Invalid combinations are rejected, e.g. a reclaim grace period that
+isn't longer than the heartbeat interval.
 
 `ORX_EXTRA_PLUGINS='["my_module:MyPlugin"]'` loads plugins that aren't packaged with an entry
 point (handy while developing one).

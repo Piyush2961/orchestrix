@@ -8,6 +8,7 @@ For real process isolation and multiple machines, use the distributed worker (``
 from __future__ import annotations
 
 import socket
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from orchestrix.models import RunStatus, Suite, TaskResult, TaskSpec
 from orchestrix.plugins.registry import PluginRegistry
+from orchestrix.worker.retry import RetryPolicy
 
 ResultCallback = Callable[[TaskSpec, TaskResult], None]
 
@@ -42,6 +44,7 @@ class LocalRunner:
         jobs: int = 1,
         workdir: Path | None = None,
         worker_id: str | None = None,
+        retry: RetryPolicy | None = None,
         on_result: ResultCallback | None = None,
     ) -> None:
         if jobs < 1:
@@ -50,6 +53,7 @@ class LocalRunner:
         self.jobs = jobs
         self.workdir = workdir or Path.cwd()
         self.worker_id = worker_id or f"local-{socket.gethostname()}"
+        self.retry = retry or RetryPolicy.none()
         self.on_result = on_result
 
     def validate(self, suite: Suite) -> list[str]:
@@ -84,8 +88,9 @@ class LocalRunner:
     def _run_with_retries(self, spec: TaskSpec) -> TaskResult:
         while True:
             result = self._run_once(spec)
-            if not (result.is_retryable and spec.can_retry()):
+            if not self.retry.should_retry(spec, result):
                 return result
+            time.sleep(self.retry.delay(spec.attempt))
             spec = spec.next_attempt()
 
     def _run_once(self, spec: TaskSpec) -> TaskResult:

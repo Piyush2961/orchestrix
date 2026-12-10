@@ -67,6 +67,8 @@ class TaskResult(BaseModel):
     metrics: dict[str, float] = Field(default_factory=dict)
     stdout_tail: str = ""
     error: str | None = None
+    #: False when the worker scheduled another attempt; only a final result settles a task.
+    final: bool = True
 
     @model_validator(mode="after")
     def _check_times(self) -> Self:

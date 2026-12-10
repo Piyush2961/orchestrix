@@ -3,6 +3,10 @@
 Delivery semantics are *at-least-once*: a message stays pending until ``ack`` is called, so a
 worker that dies mid-task leaves it recoverable. Consumers must therefore tolerate duplicates
 (results are keyed by ``(task_id, attempt)``).
+
+Liveness works with leases: a worker ``renew``s the messages it is running every heartbeat. A
+message whose lease has lapsed for longer than the reclaim grace period belongs to a dead
+worker, and any live worker may ``reclaim`` it.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ class Delivery:
     stream: str
     message_id: str
     spec: TaskSpec
+    deliveries: int = 1  # how many times this message has been handed out (>1 after reclaims)
 
 
 def routing_tag(spec: TaskSpec, sharding: ShardingStrategy) -> str | None:
@@ -52,6 +57,43 @@ class TaskQueue(ABC):
     @abstractmethod
     async def ack(self, delivery: Delivery) -> None:
         """Mark a delivery as done so it is never redelivered."""
+
+    @abstractmethod
+    async def retry_later(self, delivery: Delivery, spec: TaskSpec, delay_s: float) -> None:
+        """Atomically schedule ``spec`` (the next attempt) after ``delay_s`` and ack ``delivery``.
+
+        Scheduling the same spec twice (a duplicate run of one attempt) keeps a single entry.
+        """
+
+    @abstractmethod
+    async def promote_due(self, limit: int = 100) -> int:
+        """Move scheduled retries whose time has come onto their task stream. Returns how many."""
+
+    @abstractmethod
+    async def renew(self, consumer: str, deliveries: Sequence[Delivery]) -> list[Delivery]:
+        """Extend ``consumer``'s lease on ``deliveries``. Returns the ones it no longer owns."""
+
+    @abstractmethod
+    async def reclaim(
+        self, consumer: str, tags: Sequence[str] = (), *, min_idle_s: float, count: int = 1
+    ) -> list[Delivery]:
+        """Take over up to ``count`` messages whose lease lapsed more than ``min_idle_s`` ago."""
+
+    @abstractmethod
+    async def dead_letter(self, delivery: Delivery, reason: str) -> None:
+        """Park ``delivery`` for a human to look at, and ack it so it is never redelivered."""
+
+    @abstractmethod
+    async def heartbeat(self, worker_id: str, ttl_s: float) -> None:
+        """Mark ``worker_id`` alive for the next ``ttl_s`` seconds."""
+
+    @abstractmethod
+    async def clear_heartbeat(self, worker_id: str) -> None:
+        """Mark ``worker_id`` gone (clean shutdown)."""
+
+    @abstractmethod
+    async def live_workers(self) -> list[str]:
+        """Ids of workers with an unexpired heartbeat."""
 
     @abstractmethod
     async def publish_result(self, result: TaskResult) -> None:

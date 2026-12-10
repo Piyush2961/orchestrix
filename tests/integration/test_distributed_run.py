@@ -3,12 +3,11 @@ killed at its timeout."""
 
 from __future__ import annotations
 
-import os
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,6 @@ from orchestrix.cli import app
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
-ROOT = Path(__file__).resolve().parents[2]
 HANG = (
     "import subprocess, sys; "
     "subprocess.run([sys.executable, '-c', 'import time; time.sleep(3600)'])"
@@ -27,38 +25,10 @@ HANG = (
 
 
 @pytest.fixture
-def worker_env(redis_url: str, prefix: str) -> dict[str, str]:
-    return {
-        **os.environ,
-        "ORX_REDIS_URL": redis_url,
-        "ORX_REDIS_PREFIX": prefix,
-        "ORX_BLOCK_MS": "500",
-        "ORX_KILL_GRACE_S": "1",
-    }
-
-
-@pytest.fixture
-def workers(worker_env: dict[str, str]) -> Iterator[list[subprocess.Popen[bytes]]]:
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-m", "orchestrix", "worker", "--id", wid],
-            cwd=ROOT,
-            env=worker_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        for wid in ("w1", "w2")
-    ]
-    yield procs
-    for p in procs:
-        if p.poll() is None:
-            p.send_signal(signal.SIGINT if sys.platform == "win32" else signal.SIGTERM)
-    for p in procs:
-        try:
-            p.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
+def workers(
+    spawn_worker: Callable[[str], subprocess.Popen[bytes]],
+) -> list[subprocess.Popen[bytes]]:
+    return [spawn_worker("w1"), spawn_worker("w2")]
 
 
 def test_two_workers_split_suite_and_hanging_task_is_killed(

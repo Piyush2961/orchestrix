@@ -27,6 +27,7 @@ from orchestrix.queue.redis_streams import RedisStreamsQueue
 from orchestrix.submitter import enqueue_suite, wait_for_results
 from orchestrix.worker.agent import WorkerAgent, default_worker_id
 from orchestrix.worker.executor import SubprocessExecutor
+from orchestrix.worker.retry import RetryPolicy
 
 app = typer.Typer(help="Orchestrix: distributed, plugin-based automation.", no_args_is_help=True)
 console = Console()
@@ -52,6 +53,14 @@ def _queue(settings: Settings) -> RedisStreamsQueue:
         prefix=settings.redis_prefix,
         group=settings.consumer_group,
         results_ttl_s=settings.results_ttl_s,
+    )
+
+
+def _retry_policy(settings: Settings) -> RetryPolicy:
+    return RetryPolicy(
+        base_s=settings.retry_base_s,
+        max_delay_s=settings.retry_max_delay_s,
+        jitter=settings.retry_jitter,
     )
 
 
@@ -138,19 +147,34 @@ def run(
             f" [dim]{result.duration_ms:.0f} ms on {result.worker_id}[/dim]"
         )
 
+    def on_attempt(spec: TaskSpec, result: TaskResult) -> None:
+        console.print(
+            f"    [yellow]retry[/yellow]   {spec.plugin} [dim]attempt {result.attempt + 1}"
+            f" {result.status} on {result.worker_id}: {result.error or ''}[/dim]",
+            highlight=False,
+        )
+
     if local:
-        runner = LocalRunner(registry, jobs=jobs, workdir=Path.cwd(), on_result=on_result)
+        runner = LocalRunner(
+            registry,
+            jobs=jobs,
+            workdir=Path.cwd(),
+            retry=_retry_policy(Settings()),
+            on_result=on_result,
+        )
         with console.status(f"Running {suite.name} ({total} tasks, {jobs} job(s))..."):
             report = runner.run(suite)
     else:
-        report = asyncio.run(_run_distributed(suite, on_result))
+        report = asyncio.run(_run_distributed(suite, on_result, on_attempt))
 
     _print_report(report, verbose=verbose)
     raise typer.Exit(code=0 if report.ok else 1)
 
 
 async def _run_distributed(
-    suite: Suite, on_result: Callable[[TaskSpec, TaskResult], None]
+    suite: Suite,
+    on_result: Callable[[TaskSpec, TaskResult], None],
+    on_attempt: Callable[[TaskSpec, TaskResult], None],
 ) -> RunReport:
     settings = Settings()
     queue = _queue(settings)
@@ -164,7 +188,7 @@ async def _run_distributed(
             f"Enqueued run [bold]{report.status.run_id}[/bold] "
             f"({report.status.total} tasks). Waiting for workers..."
         )
-        return await wait_for_results(queue, report, on_result=on_result)
+        return await wait_for_results(queue, report, on_result=on_result, on_attempt=on_attempt)
     finally:
         await queue.close()
 
@@ -206,9 +230,10 @@ async def _run_worker(
 
     def on_result(spec: TaskSpec, result: TaskResult) -> None:
         style = STATUS_STYLE[result.status]
+        retry = "" if result.final else " (will retry)"
         console.print(
             f"[{style}]{result.status:<7}[/{style}] {spec.plugin} {spec.task_id[:8]}"
-            f" [dim]{result.duration_ms:.0f} ms[/dim]"
+            f" [dim]attempt {spec.attempt + 1}, {result.duration_ms:.0f} ms{retry}[/dim]"
         )
 
     agent = WorkerAgent(
@@ -218,6 +243,14 @@ async def _run_worker(
         tags=tags,
         concurrency=concurrency,
         block_ms=settings.block_ms,
+        retry=_retry_policy(settings),
+        heartbeat_interval_s=settings.heartbeat_interval_s,
+        heartbeat_ttl_s=settings.heartbeat_ttl_s,
+        reclaim_grace_s=settings.reclaim_grace_s,
+        reclaim_interval_s=settings.reclaim_interval_s,
+        retry_poll_s=settings.retry_poll_s,
+        max_deliveries=settings.max_deliveries,
+        shutdown_timeout_s=settings.shutdown_timeout_s,
         on_start=lambda spec: console.print(f"[dim]start   {spec.plugin} {spec.task_id[:8]}[/dim]"),
         on_result=on_result,
     )
@@ -229,6 +262,30 @@ async def _run_worker(
         raise typer.Exit(code=2) from exc
     finally:
         await queue.close()
+
+
+@app.command()
+def workers() -> None:
+    """List workers with a live heartbeat."""
+    settings = Settings()
+
+    async def live() -> list[str]:
+        queue = _queue(settings)
+        try:
+            return await queue.live_workers()
+        finally:
+            await queue.close()
+
+    try:
+        ids = asyncio.run(live())
+    except RedisError as exc:
+        console.print(f"[red]Cannot reach Redis at {settings.redis_url}:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+    if not ids:
+        console.print("[yellow]No live workers.[/yellow]")
+        return
+    for wid in ids:
+        console.print(wid, markup=False, highlight=False)
 
 
 def _install_stop_handlers(agent: WorkerAgent) -> None:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,12 +28,24 @@ class Settings(BaseSettings):
     controller_url: str = "http://localhost:8000"
 
     # Worker behaviour
-    heartbeat_interval_s: float = Field(default=5.0, gt=0)
-    heartbeat_ttl_s: int = Field(default=15, gt=0)
-    reclaim_grace_s: int = Field(default=30, ge=0)
-    retry_base_s: float = Field(default=1.0, ge=0)
-    kill_grace_s: float = Field(default=2.0, ge=0)  # backstop after a task's timeout_s
     worker_concurrency: int = Field(default=1, ge=1)
+    kill_grace_s: float = Field(default=2.0, ge=0)  # backstop after a task's timeout_s
+    shutdown_timeout_s: float = Field(default=30.0, ge=0)  # drain time on SIGTERM
+
+    # Liveness: every heartbeat_interval_s a worker refreshes orx:hb:<id> (TTL heartbeat_ttl_s)
+    # and renews the leases on its in-flight messages. A message whose lease has not been
+    # renewed for reclaim_grace_s belongs to a dead worker and is reclaimed (XAUTOCLAIM).
+    heartbeat_interval_s: float = Field(default=5.0, gt=0)
+    heartbeat_ttl_s: float = Field(default=15.0, gt=0)
+    reclaim_grace_s: float = Field(default=30.0, gt=0)
+    reclaim_interval_s: float = Field(default=5.0, gt=0)
+    max_deliveries: int = Field(default=3, ge=1)  # runs of one attempt before it's dead-lettered
+
+    # Retries (error/timeout only): wait min(max, base * 2**attempt) plus up to jitter * that.
+    retry_base_s: float = Field(default=1.0, ge=0)
+    retry_max_delay_s: float = Field(default=60.0, ge=0)
+    retry_jitter: float = Field(default=0.2, ge=0)
+    retry_poll_s: float = Field(default=0.5, gt=0)  # how often due retries are re-enqueued
 
     # Plugins
     # Extra plugin classes as "module:Class", for plugins not packaged with an entry point.
@@ -40,6 +53,17 @@ class Settings(BaseSettings):
 
     # Reporting
     reports_dir: str = "reports"
+
+    @model_validator(mode="after")
+    def _check_liveness(self) -> Self:
+        if self.heartbeat_ttl_s <= self.heartbeat_interval_s:
+            raise ValueError("heartbeat_ttl_s must be greater than heartbeat_interval_s")
+        if self.reclaim_grace_s <= self.heartbeat_interval_s:
+            raise ValueError(
+                "reclaim_grace_s must be greater than heartbeat_interval_s, or live workers "
+                "would have their tasks reclaimed between two lease renewals"
+            )
+        return self
 
 
 @lru_cache

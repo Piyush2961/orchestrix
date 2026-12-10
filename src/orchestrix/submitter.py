@@ -30,20 +30,33 @@ async def enqueue_suite(queue: TaskQueue, suite: Suite, run_id: str | None = Non
 
 
 async def wait_for_results(
-    queue: TaskQueue, report: RunReport, *, on_result: ResultCallback | None = None
+    queue: TaskQueue,
+    report: RunReport,
+    *,
+    on_result: ResultCallback | None = None,
+    on_attempt: ResultCallback | None = None,
 ) -> RunReport:
-    """Collect results until every task has one. Duplicate deliveries are ignored."""
+    """Collect results until every task has a final one.
+
+    ``on_attempt`` sees attempts that will be retried; ``on_result`` sees each task's final
+    result once. Duplicates (a task run twice after its worker was presumed dead) and results
+    for tasks that are already settled are ignored.
+    """
     by_id = {spec.task_id: spec for spec in report.specs}
-    seen: set[tuple[str, int]] = set()
+    seen: set[tuple[str, int, bool]] = set()
     cursor = "0"
     while len(report.results) < len(report.specs):
         results, cursor = await queue.read_results(report.status.run_id, cursor, block_ms=1000)
         for result in results:
-            key = (result.task_id, result.attempt)
+            key = (result.task_id, result.attempt, result.final)
             spec = by_id.get(result.task_id)
             if spec is None or key in seen or result.task_id in report.results:
                 continue
             seen.add(key)
+            if not result.final:
+                if on_attempt:
+                    on_attempt(spec, result)
+                continue
             report.results[result.task_id] = result
             report.attempts[result.task_id] = result.attempt + 1
             report.status.record(result)

@@ -165,16 +165,15 @@ def test_regression_gate_fails_the_task() -> None:
 
 
 def test_unavailable_provider_is_an_error_unless_fallback_allowed() -> None:
-    r = run({"model_path": str(TINY_CNN), "providers": ["directml", "cpu"], "iterations": 2})
-    if r.labels.get("execution_provider") == "DmlExecutionProvider":
-        pytest.skip("this machine has DirectML")
+    # TensorRT needs the onnxruntime-gpu build plus NVIDIA libraries: absent everywhere we test.
+    r = run({"model_path": str(TINY_CNN), "providers": ["tensorrt", "cpu"], "iterations": 2})
     assert r.status == "error"
-    assert r.error is not None and "DmlExecutionProvider is not available" in r.error
+    assert r.error is not None and "TensorrtExecutionProvider is not available" in r.error
 
     fallback = run(
         {
             "model_path": str(TINY_CNN),
-            "providers": ["directml", "cpu"],
+            "providers": ["tensorrt", "cpu"],
             "allow_fallback": True,
             "iterations": 2,
         }

@@ -50,7 +50,8 @@ class InMemoryRunStore(RunStore):
         return RunRecord.model_validate_json(raw) if raw else None
 
     async def recent(self, limit: int = 20) -> list[RunRecord]:
-        runs = [RunRecord.model_validate_json(raw) for raw in self.records.values()]
+        # Newest first; reversed insertion order breaks ties (Windows' clock ticks every ~16 ms).
+        runs = [RunRecord.model_validate_json(raw) for raw in reversed(self.records.values())]
         runs.sort(key=lambda r: r.status.created_at, reverse=True)
         return runs[:limit]
 

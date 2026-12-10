@@ -15,7 +15,10 @@ FROM ghcr.io/astral-sh/uv:0.11 AS uv
 
 FROM ${PYTHON_IMAGE} AS build-base
 COPY --from=uv /uv /usr/local/bin/uv
+# No cache mounts: the file also builds with the classic (non-BuildKit) builder that some CI
+# agents still use. Layer caching still skips the dependency install when only src changes.
 ENV UV_COMPILE_BYTECODE=1 \
+    UV_NO_CACHE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     UV_PYTHON=/usr/local/bin/python3.12
@@ -24,19 +27,15 @@ WORKDIR /app
 FROM build-base AS build-controller
 COPY pyproject.toml uv.lock README.md ./
 # Dependencies first, in their own layer: source edits don't re-download them.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project --no-editable
+RUN uv sync --locked --no-dev --no-install-project --no-editable
 COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable
+RUN uv sync --locked --no-dev --no-editable
 
 FROM build-base AS build-worker
 COPY pyproject.toml uv.lock README.md ./
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project --no-editable --extra onnx
+RUN uv sync --locked --no-dev --no-install-project --no-editable --extra onnx
 COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable --extra onnx
+RUN uv sync --locked --no-dev --no-editable --extra onnx
 
 # --------------------------------------------------------------------------- runtime
 FROM ${PYTHON_IMAGE} AS runtime

@@ -106,7 +106,8 @@ def test_post_with_json_and_headers(server: str) -> None:
 def test_connection_refused_is_a_retryable_error() -> None:
     r = check({"url": "http://127.0.0.1:9/health", "timeout_s": 2})
     assert r.status == "error" and r.is_retryable
-    assert "ConnectError" in (r.error or "")
+    # Linux/macOS refuse at once; Windows retries the SYN and gives up at the timeout.
+    assert "ConnectError" in (r.error or "") or "ConnectTimeout" in (r.error or "")
 
 
 def test_bad_params() -> None:

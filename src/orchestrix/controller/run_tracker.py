@@ -29,8 +29,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 from orchestrix.controller.planner import PlannedTask, plan_suite
-from orchestrix.controller.schemas import RunRecord, TaskView, cursor_before
+from orchestrix.controller.schemas import RunRecord, RunView, TaskView, cursor_before
 from orchestrix.controller.store import RunStore
+from orchestrix.events import EventBus, RunCompleted, RunStarted, TaskFinished
 from orchestrix.models import RunState, RunStatus, Suite, TaskResult
 from orchestrix.queue.base import TaskQueue
 from orchestrix.storage.base import ResultSink
@@ -148,6 +149,7 @@ class RunTracker:
         block_ms: int = 1000,
         retry_s: float = 1.0,
         archive_backoff_max_s: float = 30.0,
+        events: EventBus | None = None,
     ) -> None:
         self.queue = queue
         self.store = store
@@ -155,6 +157,8 @@ class RunTracker:
         self.block_ms = block_ms
         self.retry_s = retry_s
         self.archive_backoff_max_s = archive_backoff_max_s
+        #: RunStarted, TaskFinished (every attempt) and RunCompleted, for reporters.
+        self.events = events or EventBus()
         self._runs: dict[str, TrackedRun] = {}  # runs being followed
         self._followers: dict[str, asyncio.Task[None]] = {}
 
@@ -188,6 +192,7 @@ class RunTracker:
         await self.store.save(run.record)
         self._follow(run)
         log.info("run %s: %d task(s) of %s enqueued", run_id, len(plan), suite.name)
+        await self.events.emit_async(RunStarted(run_id, suite.name, len(plan), commit))
         return run
 
     async def get(self, run_id: str) -> RunRecord | None:
@@ -263,6 +268,7 @@ class RunTracker:
                     log.exception("reading results of run %s failed; retrying", run.run_id)
                     await asyncio.sleep(self.retry_s)
                     continue
+                was_settled = run.settled
                 changed = [run.apply(r) for r in results]
                 if cursor == start and all(c is Applied.IGNORED for c in changed):
                     continue
@@ -270,12 +276,42 @@ class RunTracker:
                 if failures == 0 and not cursor_before(rec.archive_cursor, start):
                     await archive(results)  # storage is in step: write just this batch
                 await self.store.save(rec)
+                await self._publish(
+                    run, results, changed, completed=run.settled and not was_settled
+                )
             log.info("run %s %s: %s", run.run_id, run.status.state, _counts(run.status))
         finally:
             self._followers.pop(run.run_id, None)
             self._runs.pop(run.run_id, None)
             with contextlib.suppress(Exception):
                 await asyncio.shield(self.store.save(rec))
+
+    async def _publish(
+        self,
+        run: TrackedRun,
+        results: list[TaskResult],
+        changed: list[Applied],
+        *,
+        completed: bool,
+    ) -> None:
+        """Tell subscribers about the attempts just applied, and the run if it just settled."""
+        if self.events.has_subscribers(TaskFinished):
+            specs = {s.task_id: s for s in run.record.specs}
+            for result, applied in zip(results, changed, strict=True):
+                if applied is Applied.IGNORED:
+                    continue
+                spec = specs.get(result.task_id)
+                await self.events.emit_async(
+                    TaskFinished(
+                        spec,
+                        result,
+                        name=spec.name if spec else "",
+                        plugin=spec.plugin if spec else "",
+                    )
+                )
+        if completed:
+            view = RunView.model_validate(run.record.model_dump(include=set(RunView.model_fields)))
+            await self.events.emit_async(RunCompleted(view))
 
     async def _archive(self, run: TrackedRun, fresh: list[TaskResult] | None = None) -> bool:
         """Write the run, and its results up to ``cursor``, to every sink. False on failure.

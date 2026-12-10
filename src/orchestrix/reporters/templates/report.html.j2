@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ run.suite_name }}: {{ summary }}</title>
+<style>
+  :root {
+    --bg: #f7f7f8; --card: #ffffff; --fg: #1d1d22; --muted: #6b6b76; --line: #e3e3e8;
+    --passed: #1a7f45; --failed: #c62828; --error: #b2400a; --skipped: #8a6d00; --not-run: #8b8b95;
+    --code: #f1f1f4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141417; --card: #1d1d22; --fg: #ececf1; --muted: #9a9aa6; --line: #33333b;
+      --passed: #4cc37f; --failed: #ff6b6b; --error: #ff9a52; --skipped: #e0c04c; --not-run: #8b8b95;
+      --code: #25252c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 48px; }
+  header h1 { margin: 0 0 4px; font-size: 22px; }
+  .verdict { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600;
+             font-size: 13px; color: #fff; vertical-align: middle; margin-left: 8px; }
+  .verdict.ok { background: var(--passed); } .verdict.bad { background: var(--failed); }
+  .verdict.running { background: var(--not-run); }
+  .meta { color: var(--muted); margin: 0; }
+  .meta code { font-size: 12px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+           gap: 12px; margin: 20px 0 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          padding: 12px 14px; }
+  .card .n { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .card .k { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--line);
+         margin-bottom: 24px; gap: 2px; }
+  .bar span { display: block; }
+  table { width: 100%; border-collapse: collapse; background: var(--card);
+          border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line);
+           vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase;
+       letter-spacing: .04em; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  .state { font-weight: 600; white-space: nowrap; }
+  .state::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                   margin-right: 6px; background: currentColor; }
+  .passed { color: var(--passed); } .failed { color: var(--failed); }
+  .error, .timeout { color: var(--error); } .skipped { color: var(--skipped); }
+  .not-run { color: var(--not-run); }
+  .bg-passed { background: var(--passed); } .bg-failed { background: var(--failed); }
+  .bg-error { background: var(--error); } .bg-skipped { background: var(--skipped); }
+  .bg-not-run { background: var(--not-run); }
+  .name { font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .tag { display: inline-block; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px;
+         font-size: 11px; color: var(--muted); margin-right: 3px; }
+  .retried { color: var(--skipped); font-size: 12px; white-space: nowrap; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  pre { background: var(--code); border-radius: 6px; padding: 10px; margin: 6px 0 0;
+        max-height: 420px; overflow: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo,
+        Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+  .errmsg { color: var(--failed); white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+  .kv { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
+  .kv b { color: var(--fg); font-weight: 600; }
+  footer { margin-top: 24px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>{{ run.suite_name }}
+    {% if pending %}<span class="verdict running">{{ status.state }}</span>
+    {% elif ok %}<span class="verdict ok">passed</span>
+    {% else %}<span class="verdict bad">{{ status.state }}</span>{% endif %}
+  </h1>
+  <p class="meta">
+    run <code>{{ run.run_id }}</code>
+    {% if run.commit %}· commit <code>{{ run.commit[:12] }}</code>{% endif %}
+    · started {{ created_at }} · {{ duration }} · sharding {{ run.sharding }}
+  </p>
+</header>
+
+<section class="cards">
+  <div class="card"><div class="n">{{ status.total }}</div><div class="k">tasks</div></div>
+  <div class="card"><div class="n passed">{{ status.passed }}</div><div class="k">passed</div></div>
+  <div class="card"><div class="n failed">{{ status.failed }}</div><div class="k">failed</div></div>
+  <div class="card"><div class="n error">{{ status.errored }}</div><div class="k">errored</div></div>
+  <div class="card"><div class="n skipped">{{ status.skipped }}</div><div class="k">skipped</div></div>
+  {% if pending %}<div class="card"><div class="n not-run">{{ pending }}</div><div class="k">not finished</div></div>{% endif %}
+  {% if flaky %}<div class="card"><div class="n skipped">{{ flaky }}</div><div class="k">passed on retry</div></div>{% endif %}
+</section>
+<div class="bar" role="img" aria-label="{{ summary }}">
+  {% for n, css, pct in segments %}<span class="bg-{{ css }}" style="width: {{ '%.3f' % pct }}%" title="{{ n }} {{ css }}"></span>{% endfor %}
+</div>
+
+<table>
+  <thead>
+    <tr><th>#</th><th>Task</th><th>Result</th><th class="num">Duration</th><th>Worker</th></tr>
+  </thead>
+  <tbody>
+  {% for row in rows %}
+    {% set t = row.task %}
+    <tr id="task-{{ t.task_id }}">
+      <td class="num sub">{{ row.position }}</td>
+      <td>
+        <div class="name">{{ row.label }}</div>
+        <div class="sub">{{ t.plugin }} · {{ t.task_id[:8] }}
+          {% for tag in t.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</div>
+        {% if t.error %}<div class="errmsg">{{ t.error | plain }}</div>{% endif %}
+        {% if t.metrics or t.labels %}
+        <div class="kv">
+          {% for k, v in t.metrics | dictsort %}{{ k }} <b>{{ v | metric }}</b>{% if not loop.last or t.labels %} · {% endif %}{% endfor %}
+          {% for k, v in t.labels | dictsort %}{{ k }} <b>{{ v }}</b>{% if not loop.last %} · {% endif %}{% endfor %}
+        </div>
+        {% endif %}
+        {% if t.stdout_tail %}
+        <details{% if row.open %} open{% endif %}><summary>output</summary><pre>{{ t.stdout_tail | plain }}</pre></details>
+        {% endif %}
+      </td>
+      <td>
+        <span class="state {{ row.css }}">{{ row.state }}</span>
+        {% if row.retried %}<div class="retried">{{ t.attempts }} attempts</div>{% endif %}
+      </td>
+      <td class="num">{{ row.duration }}</td>
+      <td class="sub">{{ t.worker_id or "" }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<footer>Generated by Orchestrix {{ version }} at {{ generated_at }}.</footer>
+</main>
+</body>
+</html>

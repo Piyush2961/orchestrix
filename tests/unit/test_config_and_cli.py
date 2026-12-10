@@ -59,3 +59,23 @@ def test_cli_validate_bad_suite(tmp_path: Path) -> None:
     result = runner.invoke(app, ["validate", str(bad)])
     assert result.exit_code == 1
     assert "Invalid suite" in result.output
+
+
+def test_local_run_writes_junit_and_html(tmp_path: Path) -> None:
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(
+        "name: local-reports\n"
+        "tasks:\n"
+        "  - plugin: shell\n    name: ok\n    params: {command: [python, -c, 'print(1)']}\n"
+        "  - plugin: shell\n    name: bad\n    max_retries: 0\n"
+        "    params: {command: [python, -c, 'import sys; sys.exit(3)']}\n"
+    )
+    junit, page = tmp_path / "junit.xml", tmp_path / "report.html"
+    result = runner.invoke(
+        app, ["run", str(suite), "--local", "--junit", str(junit), "--html", str(page)]
+    )
+    assert result.exit_code == 1, result.output  # one task failed
+    xml = junit.read_text()
+    assert 'name="local-reports"' in xml and 'tests="2" failures="1"' in xml
+    assert '<testcase classname="local-reports.shell" name="bad"' in xml
+    assert "bad" in page.read_text()

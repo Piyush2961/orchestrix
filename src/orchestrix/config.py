@@ -56,6 +56,14 @@ class Settings(BaseSettings):
 
     # Reporting
     reports_dir: str = "reports"
+    # The controller's address as browsers see it; links (e.g. from GitHub statuses) to
+    # <public_url>/runs/<id>/report.html. Defaults to nothing (no link).
+    public_url: str | None = None
+    # With both set, the controller posts a GitHub commit status for each run with a commit.
+    # (``orx run --github`` does the same from the client side, e.g. in GitHub Actions.)
+    github_token: str | None = None
+    github_repo: str | None = None  # owner/name
+    github_api_url: str = "https://api.github.com"
 
     @field_validator("sql_url", "mongo_url", mode="before")
     @classmethod

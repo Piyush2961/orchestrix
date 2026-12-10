@@ -6,6 +6,7 @@ Routes::
     POST /runs                   submit a suite -> 201 {run_id, total, warnings}
     GET  /runs                   recent runs, newest first
     GET  /runs/{run_id}          a run's status and per-task progress
+    GET  /runs/{run_id}/report.html | junit.xml | summary.md   the run as a report
     POST /runs/{run_id}/cancel   skip the run's remaining tasks
     GET  /workers                workers with a live heartbeat
 
@@ -30,7 +31,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from redis.asyncio import Redis
 
 from orchestrix import __version__
@@ -50,10 +51,12 @@ from orchestrix.controller.schemas import (
     WorkersView,
 )
 from orchestrix.controller.store import RedisRunStore, RunStore
+from orchestrix.events import EventBus
 from orchestrix.models import Suite
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.queue.base import TaskQueue
 from orchestrix.queue.redis_streams import RedisStreamsQueue
+from orchestrix.reporters import GitHubReporter, ReporterError, html, junit, markdown
 from orchestrix.storage import MongoStorage, SqlStorage, Storage
 
 log = logging.getLogger(__name__)
@@ -96,11 +99,17 @@ def create_app(
     store: RunStore | None = None,
     registry: PluginRegistry | None = None,
     storage: Storage | None = None,
+    events: EventBus | None = None,
 ) -> FastAPI:
     """Build the app. Tests inject an in-memory queue/store; by default both use Redis, and
-    long-term storage comes from ``ORX_SQL_URL`` / ``ORX_MONGO_URL``."""
+    long-term storage comes from ``ORX_SQL_URL`` / ``ORX_MONGO_URL``.
+
+    Run events go to ``events``; with ``ORX_GITHUB_TOKEN`` and ``ORX_GITHUB_REPO`` set, the
+    controller also posts a GitHub commit status for every run that has a commit.
+    """
     settings = settings or Settings()
     registry = registry or PluginRegistry.from_entry_points(extra=settings.extra_plugins)
+    bus = events or EventBus()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -123,7 +132,9 @@ def create_app(
                 await stores.sql.migrate()
             except Exception as exc:  # retried on first use; keep serving meanwhile
                 log.error("could not migrate the SQL database (will retry): %s", exc)
-        tracker = RunTracker(q, s, sinks=stores.sinks)
+        github = _github_reporter(settings)
+        detach = github.attach(bus) if github else None
+        tracker = RunTracker(q, s, sinks=stores.sinks, events=bus)
         app.state.queue = q
         app.state.tracker = tracker
         app.state.storage = stores
@@ -136,6 +147,9 @@ def create_app(
             yield
         finally:
             await tracker.stop()
+            if github is not None and detach is not None:
+                detach()
+                github.close()
             if storage is None:
                 await stores.close()
             if owned is not None:
@@ -203,14 +217,29 @@ def create_app(
     ) -> list[RunSummary]:
         return [RunSummary.of(r) for r in await tracker_of(request).recent(limit)]
 
-    @app.get("/runs/{run_id}", response_model=RunView)
-    async def get_run(run_id: str, request: Request) -> RunView:
+    async def view_of(run_id: str, request: Request) -> RunView:
         record: RunView | None = await tracker_of(request).get(run_id)
         if record is None and (sql := storage_of(request).sql) is not None:
             record = await stored(sql.run_view(run_id))  # expired from Redis; still in SQL
         if record is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"no run {run_id}")
         return record
+
+    @app.get("/runs/{run_id}", response_model=RunView)
+    async def get_run(run_id: str, request: Request) -> RunView:
+        return await view_of(run_id, request)
+
+    @app.get("/runs/{run_id}/report.html", response_class=HTMLResponse)
+    async def html_report(run_id: str, request: Request) -> str:
+        return html.render(await view_of(run_id, request))
+
+    @app.get("/runs/{run_id}/junit.xml")
+    async def junit_report(run_id: str, request: Request) -> Response:
+        return Response(junit.render(await view_of(run_id, request)), media_type="application/xml")
+
+    @app.get("/runs/{run_id}/summary.md", response_class=PlainTextResponse)
+    async def markdown_report(run_id: str, request: Request) -> str:
+        return markdown.render(await view_of(run_id, request))
 
     @app.get("/runs/{run_id}/attempts", response_model=list[AttemptRecord])
     async def attempts(
@@ -283,3 +312,22 @@ def create_app(
         return WorkersView(workers=await tracker_of(request).queue.live_workers())
 
     return app
+
+
+def _github_reporter(settings: Settings) -> GitHubReporter | None:
+    """The controller's own GitHub reporter, if ``ORX_GITHUB_TOKEN`` and ``_REPO`` are set."""
+    if not (settings.github_token and settings.github_repo):
+        return None
+    target = None
+    if settings.public_url:
+        target = settings.public_url.rstrip("/") + "/runs/{run_id}/report.html"
+    try:
+        return GitHubReporter(
+            settings.github_token,
+            settings.github_repo,
+            target_url=target,
+            api_url=settings.github_api_url,
+        )
+    except ReporterError as exc:
+        log.error("GitHub reporting disabled: %s", exc)
+        return None

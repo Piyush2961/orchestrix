@@ -9,6 +9,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
@@ -126,10 +127,20 @@ def test_orx_run_follows_and_exits_nonzero_on_failure(
         )
     )
     spawn_worker("w1")
-    result = orx(worker_env, "run", str(path))
+    junit, page = tmp_path / "reports" / "junit.xml", tmp_path / "reports" / "report.html"
+    result = orx(worker_env, "run", str(path), "--junit", str(junit), "--html", str(page))
     assert result.returncode == 1, result.stdout + result.stderr
     assert "task(s) queued" in result.stdout
     assert "3 tasks: 2 passed, 1 failed" in result.stdout
+
+    # Phase 7: the reports CI picks up.
+    suite = ET.parse(junit).getroot()[0]
+    assert (suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("3", "1", "0")
+    names = [c.get("name") for c in suite.iter("testcase")]
+    assert names == ["shell-1[1]", "shell-1[2]", "shell-2"]
+    failed = next(c for c in suite.iter("testcase") if c.find("failure") is not None)
+    assert "ZeroDivisionError" in (failed.findtext("system-out") or "")
+    assert "shell-2" in page.read_text(encoding="utf-8")
 
 
 def test_killed_controller_resumes_the_run_on_restart(

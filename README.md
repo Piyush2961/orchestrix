@@ -4,8 +4,8 @@ Distributed, plugin-based Python automation framework: splits automation jobs (t
 ONNX Runtime benchmarks) across worker machines, runs them in parallel with retries and timeouts,
 stores results in MongoDB and SQL, and publishes reports to Jenkins and GitHub.
 
-> Status: **Phase 6**: results stored in MongoDB (raw attempts and output) and SQL (run/task
-> summaries, flaky-test and benchmark history, Alembic migrations), on top of the Phase 5
+> Status: **Phase 7**: JUnit XML, HTML, Markdown and GitHub (commit status + PR comment)
+> reporters driven by run events, on top of the Phase 6 MongoDB/SQL storage, the Phase 5
 > controller and CLI, Phase 4 fault tolerance, Phase 3 Redis Streams workers and the Phase 2
 > plugin system.
 
@@ -49,6 +49,7 @@ commands exit `2`. `orx run --local` still runs a suite in-process with no infra
 | `POST /runs` | body `{"suite": {...}}` → `201 {run_id, total, warnings}`; `422` listing every problem (invalid suite, bad plugin params); unknown plugins are only warnings |
 | `GET /runs?limit=20` | recent runs, newest first |
 | `GET /runs/{run_id}` | run status, counts and per-task state (`queued`, `retrying`, `passed`, …); falls back to SQL once the Redis record has expired |
+| `GET /runs/{run_id}/report.html` · `/junit.xml` · `/summary.md` | the run as an HTML page, JUnit XML or Markdown (live while it runs) |
 | `POST /runs/{run_id}/cancel` | `409` if the run already finished |
 | `GET /workers` | live workers (from heartbeats) |
 | `GET /runs/{run_id}/attempts` | every attempt of every task, raw (Mongo) |
@@ -169,6 +170,33 @@ Migrations live in `src/orchestrix/storage/migrations` (shipped in the package, 
 controller can migrate). After changing a model: `uv run alembic revision --autogenerate -m
 "…"`; a unit test fails if the models and migrations ever disagree.
 
+## Reports
+
+```bash
+orx run suite.yaml --junit reports/junit.xml --html reports/report.html
+orx run suite.yaml --markdown "$GITHUB_STEP_SUMMARY" --github     # in GitHub Actions
+orx report <run_id> --junit reports/junit.xml                      # any run, later
+```
+
+| Reporter | Output |
+|---|---|
+| console | the Rich table `orx run` / `orx report` print (`-v`: output of non-passing tasks) |
+| `--junit PATH` | JUnit XML, one `<testcase>` per task, named by the task's stable name so Jenkins (`junit 'reports/*.xml'`) can draw its test trend and per-test history. `failed` → `<failure>`, `error`/`timeout` → `<error type=…>`, `skipped` (and unfinished) → `<skipped>`; the output tail, attempts, metrics and labels go to `<system-out>` |
+| `--html PATH` | one self-contained page (no external assets; light/dark), problems first, output collapsible. Jenkins archives it; the controller serves it at `/runs/<id>/report.html` |
+| `--markdown PATH` | a summary table, appended (so it can target `$GITHUB_STEP_SUMMARY`) |
+| `--github` | a commit status `orchestrix/<suite>` (`pending` at submit, then `success`/`failure`; branch protection can require it) and, on a pull request, one summary comment per suite, edited in place on later runs. Reads `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `GITHUB_SHA`, `GITHUB_REF` (or `ORX_GITHUB_TOKEN`/`_REPO`/`_SHA`/`_PR`) |
+
+A reporter that fails (unwritable path, GitHub API error) prints a warning; the exit code still
+reflects the tests. The controller can post statuses itself instead: set `ORX_GITHUB_TOKEN`,
+`ORX_GITHUB_REPO` and, for a link to the HTML report, `ORX_PUBLIC_URL`.
+
+**Events (Observer).** Reporters don't know who runs the suite. Runners publish to an
+`EventBus` (`src/orchestrix/events.py`): `RunStarted`, `TaskStarted`, `TaskFinished` (every
+attempt; `result.final` says whether another follows) and `RunCompleted`. The local runner, the
+worker agent and the controller's run tracker publish; reporters subscribe
+(`reporter.attach(bus)`). A failing handler never stops the others or the publisher, and the
+controller runs handlers off its event loop (`emit_async`) so a slow GitHub call can't stall it.
+
 ## Plugins
 
 A plugin is a `BasePlugin[ParamsModel]` subclass. The base class's `execute()` is a template
@@ -212,7 +240,8 @@ All settings come from environment variables prefixed with `ORX_` (or a `.env` f
 `ORX_REDIS_URL`, `ORX_REDIS_PREFIX` (default `orx`), `ORX_WORKER_CONCURRENCY`,
 `ORX_KILL_GRACE_S`, the liveness and retry settings in the table above, and storage:
 `ORX_SQL_URL` (default `sqlite:///./orchestrix.db`; empty disables), `ORX_SQL_AUTO_MIGRATE`
-(default true), `ORX_MONGO_URL` (default off), `ORX_MONGO_DB` (default `orchestrix`). See
+(default true), `ORX_MONGO_URL` (default off), `ORX_MONGO_DB` (default `orchestrix`), and
+reporting: `ORX_PUBLIC_URL`, `ORX_GITHUB_TOKEN`, `ORX_GITHUB_REPO`, `ORX_GITHUB_API_URL`. See
 `src/orchestrix/config.py`. Invalid combinations are rejected, e.g. a reclaim grace period that
 isn't longer than the heartbeat interval.
 

@@ -29,11 +29,22 @@ from rich.table import Table
 from orchestrix import __version__
 from orchestrix.client import ControllerClient, ControllerError, ControllerUnavailableError
 from orchestrix.config import Settings
-from orchestrix.controller.schemas import RunHistory, RunView, TaskView
+from orchestrix.controller.schemas import RunHistory, RunView
+from orchestrix.events import EventBus, RunCompleted, RunStarted
 from orchestrix.local_runner import LocalRunner
 from orchestrix.models import Suite, TaskResult, TaskSpec
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.queue.redis_streams import RedisStreamsQueue
+from orchestrix.reporters import (
+    ConsoleReporter,
+    GitHubReporter,
+    HtmlReporter,
+    JUnitReporter,
+    MarkdownReporter,
+    Reporter,
+    ReporterError,
+)
+from orchestrix.reporters.console import STATUS_STYLE, summarise_metrics, task_table
 from orchestrix.worker.agent import WorkerAgent, default_worker_id
 from orchestrix.worker.executor import SubprocessExecutor
 from orchestrix.worker.retry import RetryPolicy
@@ -46,15 +57,6 @@ app.add_typer(db_app, name="db")
 console = Console()
 err_console = Console(stderr=True)
 
-STATUS_STYLE = {
-    "passed": "green",
-    "failed": "red",
-    "error": "bold red",
-    "timeout": "magenta",
-    "skipped": "yellow",
-    "queued": "dim",
-    "retrying": "yellow",
-}
 STATE_STYLE = {
     "pending": "dim",
     "running": "cyan",
@@ -64,6 +66,28 @@ STATE_STYLE = {
 }
 
 SuiteArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True)]
+JUnitOpt = Annotated[
+    Path | None,
+    typer.Option("--junit", help="Write a JUnit XML report here (for Jenkins, GitLab, ...)"),
+]
+HtmlOpt = Annotated[
+    Path | None, typer.Option("--html", help="Write a self-contained HTML report here")
+]
+MarkdownOpt = Annotated[
+    Path | None,
+    typer.Option(
+        "--markdown",
+        help='Append a Markdown summary here (e.g. "$GITHUB_STEP_SUMMARY")',
+    ),
+]
+GitHubOpt = Annotated[
+    bool,
+    typer.Option(
+        "--github",
+        help="Post a GitHub commit status (and a PR comment when on a pull request). "
+        "Reads GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_REF (or ORX_GITHUB_*)",
+    ),
+]
 
 
 def _registry() -> PluginRegistry:
@@ -162,6 +186,10 @@ def run(
             "[default: $GITHUB_SHA / $GIT_COMMIT / $CI_COMMIT_SHA, else `git rev-parse HEAD`]"
         ),
     ] = None,
+    junit: JUnitOpt = None,
+    html: HtmlOpt = None,
+    markdown: MarkdownOpt = None,
+    github: GitHubOpt = False,
 ) -> None:
     """Submit a suite to the controller and follow it (or --detach, or --local).
 
@@ -170,6 +198,16 @@ def run(
     suite = _load_suite(suite_path)
     registry = _registry()
     _check_plugins(suite, registry)
+    if detach and (junit or html or markdown or github):
+        err_console.print(
+            "[red]--detach returns before the run finishes, so it can't write reports.[/red] "
+            "Use `orx report RUN_ID --junit ...` once it's done."
+        )
+        raise typer.Exit(code=2)
+    commit = commit or _detect_commit()
+    bus = _report_bus(
+        ConsoleReporter(console, verbose=verbose), junit, html, markdown, github, commit=commit
+    )
 
     if local:
         total = len(suite.to_task_specs("count"))
@@ -193,13 +231,14 @@ def run(
             workdir=Path.cwd(),
             retry=_retry_policy(Settings()),
             on_result=on_result,
+            events=bus,  # RunStarted / RunCompleted drive the reporters
         )
         with console.status(f"Running {suite.name} ({total} tasks, {jobs} job(s))..."):
-            view = runner.run(suite).to_view()
+            view = runner.run(suite, commit=commit).to_view()
     else:
         settings = Settings()
         with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
-            accepted = client.submit(suite, commit=commit or _detect_commit())
+            accepted = client.submit(suite, commit=commit)
             for warning in accepted.warnings:
                 err_console.print(f"[yellow]warning:[/yellow] {warning}", highlight=False)
             if detach:
@@ -210,10 +249,58 @@ def run(
                 f"[dim](orx status {accepted.run_id} --watch)[/dim]",
                 highlight=False,
             )
+            bus.emit(RunStarted(accepted.run_id, suite.name, accepted.total, commit))
             view = _follow(client, accepted.run_id)
+        bus.emit(RunCompleted(view))
 
-    _print_report(view, verbose=verbose)
     raise typer.Exit(code=0 if view.ok else 1)
+
+
+def _report_bus(
+    console_reporter: Reporter | None,
+    junit: Path | None,
+    html: Path | None,
+    markdown: Path | None,
+    github: bool,
+    *,
+    commit: str | None = None,
+) -> EventBus:
+    """An event bus with the requested reporters subscribed to RunStarted / RunCompleted.
+
+    A reporter that fails prints a warning; it doesn't change the exit code.
+    """
+
+    def warn(event: Any, handler: Any, exc: Exception) -> None:
+        err_console.print(f"[yellow]warning:[/yellow] report failed: {exc}", highlight=False)
+
+    bus = EventBus(on_error=warn)
+    reporters: list[Reporter] = [] if console_reporter is None else [console_reporter]
+    if junit:
+        reporters.append(JUnitReporter(junit))
+    if html:
+        reporters.append(HtmlReporter(html))
+    if markdown:
+        reporters.append(MarkdownReporter(markdown, append=True))
+    if github:
+        try:
+            gh = GitHubReporter.from_env(sha=commit)
+        except ReporterError as exc:
+            err_console.print(f"[red]--github: {exc}[/red]", highlight=False)
+            raise typer.Exit(code=2) from None
+        bus.subscribe(RunStarted, gh.started)
+        reporters.append(gh)
+    for reporter in reporters:
+        bus.subscribe(RunCompleted, _announcing(reporter))
+    return bus
+
+
+def _announcing(reporter: Reporter) -> Any:
+    def handle(event: RunCompleted) -> None:
+        where = reporter.report(event.run)
+        if not isinstance(reporter, ConsoleReporter):
+            console.print(f"[dim]{reporter.name} report: {where}[/dim]", highlight=False)
+
+    return handle
 
 
 def _detect_commit() -> str | None:
@@ -402,27 +489,8 @@ def _render_status(view: RunView) -> RenderableType:
     ]
     parts: list[RenderableType] = [header, bar, counts]
     if interesting:
-        parts.append(_task_table(interesting, numbered=False))
+        parts.append(task_table(interesting, numbered=False))
     return Group(*parts)
-
-
-def _task_table(tasks: list[TaskView], *, numbered: bool = True, title: str | None = None) -> Table:
-    table = Table(title=title)
-    columns = ["task", "status", "attempts", "duration", "worker", "details"]
-    for col in ["#", *columns] if numbered else columns:
-        table.add_column(col, overflow="fold")
-    for i, t in enumerate(tasks, start=1):
-        style = STATUS_STYLE[t.state]
-        row = [
-            t.name or t.plugin,
-            f"[{style}]{t.state}[/{style}]",
-            str(t.attempts),
-            f"{t.duration_ms:,.0f} ms" if t.duration_ms is not None else "",
-            t.worker_id or "",
-            t.error or _summarise_metrics(t.metrics),
-        ]
-        table.add_row(*([str(i), *row] if numbered else row))
-    return table
 
 
 @app.command()
@@ -431,8 +499,12 @@ def report(
     verbose: Annotated[
         bool, typer.Option("--verbose", "-v", help="Show output tail of non-passing tasks")
     ] = False,
+    junit: JUnitOpt = None,
+    html: HtmlOpt = None,
+    markdown: MarkdownOpt = None,
+    github: GitHubOpt = False,
 ) -> None:
-    """Print a run's result table. Exits non-zero if any task failed or errored."""
+    """Print a run's result table (and write reports). Exits non-zero if any task failed."""
     settings = Settings()
     with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
         view = client.run(run_id)
@@ -440,7 +512,10 @@ def report(
         console.print(
             f"[yellow]Run still in progress ({view.status.done}/{view.status.total}).[/yellow]"
         )
-    _print_report(view, verbose=verbose)
+    bus = _report_bus(
+        ConsoleReporter(console, verbose=verbose), junit, html, markdown, github, commit=view.commit
+    )
+    bus.emit(RunCompleted(view))
     raise typer.Exit(code=0 if view.ok else 1)
 
 
@@ -606,7 +681,7 @@ def attempts(
             "yes" if a.final else "[dim]retried[/dim]",
             f"{a.duration_ms:,.0f} ms",
             a.worker_id,
-            a.error or labels or _summarise_metrics(a.metrics),
+            a.error or labels or summarise_metrics(a.metrics),
         )
     console.print(table)
 
@@ -816,29 +891,6 @@ def _install_stop_handlers(agent: WorkerAgent) -> None:
     else:
         loop.add_signal_handler(signal.SIGINT, request_stop)
         loop.add_signal_handler(signal.SIGTERM, request_stop)
-
-
-def _print_report(view: RunView, *, verbose: bool) -> None:
-    console.print(
-        _task_table(view.tasks, title=f"{view.suite_name}  [dim]run {view.run_id[:12]}[/dim]")
-    )
-    s = view.status
-    console.print(
-        f"[bold]{s.total} tasks:[/bold] [green]{s.passed} passed[/green], "
-        f"[red]{s.failed} failed[/red], [bold red]{s.errored} errored[/bold red], "
-        f"[yellow]{s.skipped} skipped[/yellow]"
-    )
-    if verbose:
-        for t in view.tasks:
-            if t.settled and t.state != "passed" and t.stdout_tail:
-                console.rule(f"{t.name or t.plugin} {t.task_id[:8]} ({t.state})")
-                console.print(t.stdout_tail, markup=False, highlight=False)
-
-
-def _summarise_metrics(metrics: dict[str, float]) -> str:
-    if "tests" in metrics:
-        return f"{metrics.get('passed', 0):.0f}/{metrics['tests']:.0f} tests passed"
-    return ""
 
 
 if __name__ == "__main__":

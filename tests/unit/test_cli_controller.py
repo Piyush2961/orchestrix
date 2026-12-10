@@ -50,16 +50,20 @@ def queue() -> InMemoryQueue:
 def http(
     queue: InMemoryQueue, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Iterator[TestClient]:
+    storage = Storage(sql=SqlStorage(f"sqlite:///{tmp_path / 'orx.db'}"))
     app = create_app(
         Settings(),
         queue=queue,
         store=InMemoryRunStore(),
         registry=PluginRegistry.from_entry_points(),
-        storage=Storage(sql=SqlStorage(f"sqlite:///{tmp_path / 'orx.db'}")),
+        storage=storage,
     )
     with TestClient(app) as tc:
         monkeypatch.setattr(cli, "ControllerClient", lambda _url: InProcessClient(tc))
         yield tc
+        assert tc.portal is not None
+        tc.portal.call(app.state.tracker.stop)  # (no more writes) ...
+        tc.portal.call(storage.close)  # ... then close: injected storage is ours to close
 
 
 @pytest.fixture
@@ -210,3 +214,71 @@ def test_commit_is_detected_from_ci_variables(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv("GITHUB_SHA")
     monkeypatch.setenv("GIT_COMMIT", "beef")
     assert cli._detect_commit() == "beef"
+
+
+def test_run_writes_reports(
+    http: TestClient, queue: InMemoryQueue, suite_file: Path, tmp_path: Path
+) -> None:
+    agent = start_worker(http, queue)
+    junit, page, summary = tmp_path / "r/junit.xml", tmp_path / "r/report.html", tmp_path / "s.md"
+    try:
+        result = runner.invoke(
+            cli.app,
+            [
+                "run",
+                str(suite_file),
+                "--commit",
+                "abc123",
+                "--junit",
+                str(junit),
+                "--html",
+                str(page),
+                "--markdown",
+                str(summary),
+            ],
+        )
+    finally:
+        agent.stop()
+    assert result.exit_code == 0, result.output
+    assert f"junit report: {junit}" in result.output
+    assert 'tests="3" failures="0" errors="0"' in junit.read_text()
+    assert "cli-demo" in page.read_text() and "abc123" in page.read_text()
+    assert summary.read_text().startswith("### ✅ Orchestrix: cli-demo")
+
+    run_id = http.get("/runs").json()[0]["run_id"]
+    again = tmp_path / "again.xml"
+    report = runner.invoke(cli.app, ["report", run_id, "--junit", str(again)])
+    assert report.exit_code == 0, report.output
+    assert again.read_text() == junit.read_text()  # same run, same report
+
+
+def test_detached_run_cannot_write_reports(http: TestClient, suite_file: Path) -> None:
+    result = runner.invoke(cli.app, ["run", str(suite_file), "-d", "--junit", "x.xml"])
+    assert result.exit_code == 2
+    assert "can't write reports" in result.output
+
+
+def test_report_failure_is_a_warning_not_a_failed_run(
+    http: TestClient, queue: InMemoryQueue, suite_file: Path, tmp_path: Path
+) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    agent = start_worker(http, queue)
+    try:
+        result = runner.invoke(
+            cli.app, ["run", str(suite_file), "--junit", str(blocker / "junit.xml")]
+        )
+    finally:
+        agent.stop()
+    assert result.exit_code == 0
+    assert "report failed: cannot write" in result.output
+
+
+def test_github_flag_needs_configuration(
+    http: TestClient, suite_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in ("GITHUB_TOKEN", "ORX_GITHUB_TOKEN", "GITHUB_REPOSITORY", "ORX_GITHUB_REPO"):
+        monkeypatch.delenv(var, raising=False)
+    result = runner.invoke(cli.app, ["run", str(suite_file), "--github"])
+    assert result.exit_code == 2
+    assert "needs a token" in result.output

@@ -12,8 +12,9 @@ import pytest
 from fastapi import FastAPI
 
 from orchestrix.config import Settings
-from orchestrix.controller.api import check_suite, create_app
+from orchestrix.controller.api import _github_reporter, check_suite, create_app
 from orchestrix.controller.store import InMemoryRunStore
+from orchestrix.events import EventBus, RunCompleted, RunStarted
 from orchestrix.models import Suite
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.queue import InMemoryQueue
@@ -50,6 +51,7 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
         httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as c,
     ):
         yield c
+        await app.state.storage.close()  # injected storage is the caller's to close
 
 
 async def eventually(predicate: Callable[[], Any], limit_s: float = 5.0) -> None:
@@ -262,3 +264,77 @@ async def test_database_outage_is_503_and_degraded_health(
     finally:
         await app.state.storage.sql.close()
         app.state.storage.sql = sql
+
+
+async def test_run_reports_are_served(client: httpx.AsyncClient, queue: InMemoryQueue) -> None:
+    run_id = (await client.post("/runs", json={"suite": SUITE, "commit": "f00d"})).json()["run_id"]
+    agent = WorkerAgent(queue, FakeExecutor(), worker_id="w1", block_ms=20)
+    task = asyncio.create_task(agent.run())
+
+    async def finished() -> bool:
+        return bool((await client.get(f"/runs/{run_id}")).json()["status"]["state"] == "completed")
+
+    try:
+        await eventually(finished)
+    finally:
+        agent.stop()
+        await task
+
+    page = await client.get(f"/runs/{run_id}/report.html")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert "api" in page.text and "f00d" in page.text
+
+    xml = await client.get(f"/runs/{run_id}/junit.xml")
+    assert xml.headers["content-type"].startswith("application/xml")
+    assert 'tests="3" failures="0" errors="0" skipped="0"' in xml.text
+
+    md = await client.get(f"/runs/{run_id}/summary.md")
+    assert md.text.startswith("### ✅ Orchestrix: api")
+
+    for suffix in ("report.html", "junit.xml", "summary.md"):
+        assert (await client.get(f"/runs/nope/{suffix}")).status_code == 404
+
+
+async def test_controller_publishes_run_events(queue: InMemoryQueue, tmp_path: Path) -> None:
+    bus = EventBus()
+    seen: list[str] = []
+    bus.subscribe(RunStarted, lambda e: seen.append(f"started {e.total}"))
+    bus.subscribe(RunCompleted, lambda e: seen.append(f"completed {e.run.status.state}"))
+    storage = Storage(sql=SqlStorage(f"sqlite:///{tmp_path / 'orx.db'}"))
+    app = create_app(
+        Settings(),
+        queue=queue,
+        store=InMemoryRunStore(),
+        registry=PluginRegistry.from_entry_points(),
+        storage=storage,
+        events=bus,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as c,
+    ):
+        await c.post("/runs", json={"suite": SUITE})
+        agent = WorkerAgent(queue, FakeExecutor(), worker_id="w1", block_ms=20)
+        task = asyncio.create_task(agent.run())
+
+        async def completed() -> bool:
+            return len(seen) == 2
+
+        try:
+            await eventually(completed)
+        finally:
+            agent.stop()
+            await task
+    await storage.close()
+    assert seen == ["started 3", "completed completed"]
+
+
+def test_controller_github_reporter_needs_token_and_repo() -> None:
+    assert _github_reporter(Settings(github_token=None, github_repo="o/r")) is None
+    assert _github_reporter(Settings(github_token="t", github_repo="not valid")) is None
+    gh = _github_reporter(
+        Settings(github_token="t", github_repo="o/r", public_url="http://ctl:8000/")
+    )
+    assert gh is not None
+    assert gh.target_url == "http://ctl:8000/runs/{run_id}/report.html"
+    gh.close()

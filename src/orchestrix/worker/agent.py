@@ -28,6 +28,7 @@ import time
 from collections.abc import Callable, Coroutine, Sequence
 from typing import Any
 
+from orchestrix.events import EventBus, TaskFinished, TaskStarted
 from orchestrix.models import TaskResult, TaskSpec
 from orchestrix.queue.base import Delivery, TaskQueue
 from orchestrix.worker.executor import Executor
@@ -63,6 +64,7 @@ class WorkerAgent:
         shutdown_timeout_s: float = 30.0,
         on_start: StartCallback | None = None,
         on_result: ResultCallback | None = None,
+        events: EventBus | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1")
@@ -84,6 +86,8 @@ class WorkerAgent:
         self.shutdown_timeout_s = shutdown_timeout_s
         self.on_start = on_start
         self.on_result = on_result
+        #: TaskStarted / TaskFinished for every attempt this worker runs.
+        self.events = events or EventBus()
         self.processed = 0
         self.reclaimed = 0
         self.retries_scheduled = 0
@@ -176,6 +180,7 @@ class WorkerAgent:
             else:
                 if self.on_start:
                     self.on_start(spec)
+                self.events.emit(TaskStarted(spec, self.worker_id))
                 result = await self.executor.execute(spec, worker_id=self.worker_id)
                 retry = self.retry.should_retry(spec, result)
             if retry:
@@ -203,6 +208,7 @@ class WorkerAgent:
         finally:
             self._leases.pop(delivery.message_id, None)
         self.processed += 1
+        self.events.emit(TaskFinished(spec, result, name=spec.name, plugin=spec.plugin))
         if self.on_result:
             self.on_result(spec, result)
 

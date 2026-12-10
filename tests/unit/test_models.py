@@ -112,6 +112,30 @@ class TestSuite:
         a.params["k"] = 99
         assert b.params["k"] == 1
 
+    def test_task_names_default_and_number_repeats(self) -> None:
+        suite = Suite.model_validate(
+            {
+                "name": "s",
+                "tasks": [
+                    {"plugin": "shell"},
+                    {"plugin": "shell", "name": "unit", "repeat": 2},
+                    {"plugin": "pytest", "repeat": 2},
+                ],
+            }
+        )
+        names = [spec.name for spec in suite.to_task_specs("r")]
+        assert names == ["shell-1", "unit[1]", "unit[2]", "pytest-3[1]", "pytest-3[2]"]
+
+    def test_duplicate_task_names_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="duplicate task name 'a'"):
+            Suite.model_validate(
+                {"name": "s", "tasks": [{"plugin": "x", "name": "a"}, {"plugin": "y", "name": "a"}]}
+            )
+        with pytest.raises(ValidationError, match="duplicate task name 'shell-2'"):
+            Suite.model_validate(
+                {"name": "s", "tasks": [{"plugin": "x", "name": "shell-2"}, {"plugin": "shell"}]}
+            )
+
     def test_empty_tasks_rejected(self) -> None:
         with pytest.raises(ValidationError):
             Suite.model_validate({"name": "s", "tasks": []})

@@ -137,11 +137,11 @@ class InMemoryQueue(TaskQueue):
         self.results[result.run_id].append(result)
 
     async def read_results(
-        self, run_id: str, cursor: str = "0", *, block_ms: int = 1000
+        self, run_id: str, cursor: str = "0", *, block_ms: int | None = 1000
     ) -> tuple[list[TaskResult], str]:
         start = int(cursor)
         new = self.results[run_id][start:]
-        if not new:
+        if not new and block_ms is not None:
             await asyncio.sleep(min(block_ms, 50) / 1000)
         return new, str(start + len(new))
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -27,7 +29,7 @@ from rich.table import Table
 from orchestrix import __version__
 from orchestrix.client import ControllerClient, ControllerError, ControllerUnavailableError
 from orchestrix.config import Settings
-from orchestrix.controller.schemas import RunView, TaskView
+from orchestrix.controller.schemas import RunHistory, RunView, TaskView
 from orchestrix.local_runner import LocalRunner
 from orchestrix.models import Suite, TaskResult, TaskSpec
 from orchestrix.plugins.registry import PluginRegistry
@@ -37,6 +39,10 @@ from orchestrix.worker.executor import SubprocessExecutor
 from orchestrix.worker.retry import RetryPolicy
 
 app = typer.Typer(help="Orchestrix: distributed, plugin-based automation.", no_args_is_help=True)
+history_app = typer.Typer(help="Query run history (SQL storage, via the controller).")
+db_app = typer.Typer(help="Manage the SQL database schema (Alembic migrations).")
+app.add_typer(history_app, name="history")
+app.add_typer(db_app, name="db")
 console = Console()
 err_console = Console(stderr=True)
 
@@ -149,6 +155,13 @@ def run(
     verbose: Annotated[
         bool, typer.Option("--verbose", "-v", help="Show output tail of non-passing tasks")
     ] = False,
+    commit: Annotated[
+        str | None,
+        typer.Option(
+            help="Code revision under test, for history and flaky detection "
+            "[default: $GITHUB_SHA / $GIT_COMMIT / $CI_COMMIT_SHA, else `git rev-parse HEAD`]"
+        ),
+    ] = None,
 ) -> None:
     """Submit a suite to the controller and follow it (or --detach, or --local).
 
@@ -166,7 +179,12 @@ def run(
             nonlocal done
             done += 1
             _print_task_line(
-                done, total, spec.plugin, result.status, result.duration_ms, result.worker_id
+                done,
+                total,
+                spec.name or spec.plugin,
+                result.status,
+                result.duration_ms,
+                result.worker_id,
             )
 
         runner = LocalRunner(
@@ -181,7 +199,7 @@ def run(
     else:
         settings = Settings()
         with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
-            accepted = client.submit(suite)
+            accepted = client.submit(suite, commit=commit or _detect_commit())
             for warning in accepted.warnings:
                 err_console.print(f"[yellow]warning:[/yellow] {warning}", highlight=False)
             if detach:
@@ -196,6 +214,21 @@ def run(
 
     _print_report(view, verbose=verbose)
     raise typer.Exit(code=0 if view.ok else 1)
+
+
+def _detect_commit() -> str | None:
+    """The revision being tested: from CI (GitHub Actions, Jenkins, GitLab) or the git checkout."""
+    for var in ("GITHUB_SHA", "GIT_COMMIT", "CI_COMMIT_SHA"):
+        if value := os.environ.get(var, "").strip():
+            return value[:64]
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and sha else None
 
 
 def _print_task_line(
@@ -232,7 +265,7 @@ def _follow(client: ControllerClient, run_id: str, poll_s: float = 0.5) -> RunVi
                     _print_task_line(
                         len(printed),
                         view.status.total,
-                        task.plugin,
+                        task.name or task.plugin,
                         task.state,
                         task.duration_ms,
                         task.worker_id,
@@ -240,8 +273,9 @@ def _follow(client: ControllerClient, run_id: str, poll_s: float = 0.5) -> RunVi
                 elif task.state == "retrying" and retries_seen.get(task.task_id, 0) < task.attempts:
                     retries_seen[task.task_id] = task.attempts
                     console.print(
-                        f"    [yellow]retry[/yellow]   {task.plugin} [dim]attempt {task.attempts}"
-                        f" {task.last_status} on {task.worker_id}: {task.error or ''}[/dim]",
+                        f"    [yellow]retry[/yellow]   {task.name or task.plugin} [dim]attempt"
+                        f" {task.attempts} {task.last_status} on {task.worker_id}:"
+                        f" {task.error or ''}[/dim]",
                         highlight=False,
                     )
             if view.status.done >= view.status.total:
@@ -351,7 +385,9 @@ def _render_status(view: RunView) -> RenderableType:
     retrying = sum(t.state == "retrying" for t in view.tasks)
     header = (
         f"[bold]{view.suite_name}[/bold]  run {view.run_id}  [{style}]{s.state}[/{style}]"
-        f"  [dim]{elapsed:,.1f}s, sharding={view.sharding.value}[/dim]"
+        f"  [dim]{elapsed:,.1f}s, sharding={view.sharding.value}"
+        + (f", commit {view.commit[:10]}" if view.commit else "")
+        + "[/dim]"
     )
     bar = Table.grid(padding=(0, 1))
     bar.add_row(ProgressBar(total=s.total, completed=s.done, width=40), f"{s.done}/{s.total}")
@@ -372,13 +408,13 @@ def _render_status(view: RunView) -> RenderableType:
 
 def _task_table(tasks: list[TaskView], *, numbered: bool = True, title: str | None = None) -> Table:
     table = Table(title=title)
-    columns = ["plugin", "status", "attempts", "duration", "worker", "details"]
+    columns = ["task", "status", "attempts", "duration", "worker", "details"]
     for col in ["#", *columns] if numbered else columns:
         table.add_column(col, overflow="fold")
     for i, t in enumerate(tasks, start=1):
         style = STATUS_STYLE[t.state]
         row = [
-            t.plugin,
+            t.name or t.plugin,
             f"[{style}]{t.state}[/{style}]",
             str(t.attempts),
             f"{t.duration_ms:,.0f} ms" if t.duration_ms is not None else "",
@@ -534,6 +570,236 @@ def workers() -> None:
         console.print(wid, markup=False, highlight=False)
 
 
+# --------------------------------------------------------------------------- stored results
+
+
+def _when(dt: datetime | None) -> str:
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S") if dt else ""
+
+
+def _ms(value: float | None) -> str:
+    return f"{value:,.1f}" if value is not None else ""
+
+
+@app.command()
+def attempts(
+    run_id: str,
+    task: Annotated[str | None, typer.Option("--task", "-t", help="Only this task id")] = None,
+) -> None:
+    """Every attempt of a run's tasks, including retried ones (from Mongo)."""
+    settings = Settings()
+    with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
+        rows = client.attempts(run_id, task_id=task)
+    if not rows:
+        console.print(f"[yellow]No stored attempts for run {run_id}.[/yellow]")
+        raise typer.Exit(code=1)
+    table = Table(title=f"Attempts of run {run_id[:12]}")
+    for col in ("task", "attempt", "status", "final", "duration", "worker", "details"):
+        table.add_column(col, overflow="fold")
+    for a in rows:
+        style = STATUS_STYLE[a.status]
+        labels = " ".join(f"{k}={v}" for k, v in sorted(a.labels.items()))
+        table.add_row(
+            a.name or a.plugin,
+            str(a.attempt),
+            f"[{style}]{a.status}[/{style}]",
+            "yes" if a.final else "[dim]retried[/dim]",
+            f"{a.duration_ms:,.0f} ms",
+            a.worker_id,
+            a.error or labels or _summarise_metrics(a.metrics),
+        )
+    console.print(table)
+
+
+@app.command()
+def logs(
+    run_id: str,
+    task: Annotated[str, typer.Argument(help="Task id or task name")],
+    attempt: Annotated[
+        int | None, typer.Option("--attempt", "-a", min=0, help="Default: the last one")
+    ] = None,
+) -> None:
+    """Print the output a task attempt captured (from Mongo)."""
+    settings = Settings()
+    with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
+        text = client.log(run_id, task, attempt=attempt)
+    sys.stdout.write(text if text.endswith("\n") or not text else text + "\n")
+
+
+@history_app.command("runs")
+def history_runs(
+    suite: Annotated[str | None, typer.Option("--suite", "-s")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=500)] = 20,
+) -> None:
+    """Stored runs, newest first."""
+    settings = Settings()
+    with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
+        rows = client.history_runs(suite=suite, limit=limit)
+    _print_history_runs(rows)
+
+
+def _print_history_runs(rows: list[RunHistory]) -> None:
+    if not rows:
+        console.print("[yellow]No stored runs.[/yellow]")
+        return
+    table = Table(title="Run history")
+    table.add_column("run id", no_wrap=True)
+    table.add_column("suite", no_wrap=True)
+    for col in ("state", "passed", "failed", "errored", "skipped", "commit"):
+        table.add_column(col)
+    table.add_column("created", no_wrap=True)
+    for r in rows:
+        style = STATE_STYLE[r.state]
+        table.add_row(
+            r.run_id,
+            r.suite,
+            f"[{style}]{r.state}[/{style}]",
+            f"{r.passed}/{r.total}",
+            str(r.failed),
+            str(r.errored),
+            str(r.skipped),
+            (r.commit or "")[:10],
+            _when(r.created_at),
+        )
+    console.print(table)
+
+
+@history_app.command("task")
+def history_task(
+    suite: str,
+    name: Annotated[str, typer.Argument(help="Task name, e.g. shell-1 or shell-1[2]")],
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=500)] = 20,
+) -> None:
+    """One task's results across runs, newest first."""
+    settings = Settings()
+    with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
+        rows = client.history_tasks(suite, name, limit=limit)
+    if not rows:
+        console.print(f"[yellow]No stored results for {name} in suite {suite}.[/yellow]")
+        return
+    table = Table(title=f"{suite} / {name}")
+    for col in ("run", "status", "attempts", "duration", "worker", "commit", "when", "error"):
+        table.add_column(col, overflow="fold")
+    for t in rows:
+        style = STATUS_STYLE[t.status]
+        table.add_row(
+            t.run_id[:12],
+            f"[{style}]{t.status}[/{style}]",
+            str(t.attempts),
+            f"{t.duration_ms:,.0f} ms" if t.duration_ms is not None else "",
+            t.worker_id or "",
+            (t.commit or "")[:10],
+            _when(t.run_created_at),
+            t.error or "",
+        )
+    console.print(table)
+
+
+@history_app.command("flaky")
+def history_flaky(
+    suite: Annotated[str | None, typer.Option("--suite", "-s")] = None,
+    window: Annotated[
+        int, typer.Option("--window", "-w", min=2, max=500, help="Look at each suite's last N runs")
+    ] = 20,
+) -> None:
+    """Tasks that both passed and failed recently, or passed only on a retry."""
+    settings = Settings()
+    with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
+        rows = client.flaky(suite=suite, window=window)
+    if not rows:
+        console.print(f"[green]No flaky tasks in the last {window} runs.[/green]")
+        return
+    table = Table(title=f"Flaky tasks (last {window} runs per suite)")
+    for col in ("suite", "task", "runs", "passed", "not passed", "passed on retry", "flips"):
+        table.add_column(col)
+    table.add_column("same commit, both outcomes", overflow="fold")
+    for f in rows:
+        table.add_row(
+            f.suite,
+            f.name,
+            str(f.runs),
+            str(f.passed),
+            str(f.not_passed),
+            str(f.passed_on_retry),
+            str(f.flips),
+            ", ".join(c[:10] for c in f.mixed_commits),
+        )
+    console.print(table)
+
+
+@history_app.command("bench")
+def history_bench(
+    model: str,
+    provider: Annotated[str | None, typer.Option("--provider", "-p")] = None,
+    batch_size: Annotated[int | None, typer.Option("--batch-size", "-b", min=1)] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=1000)] = 30,
+) -> None:
+    """Latency trend of a model, oldest to newest (e.g. squeezenet on DirectML)."""
+    settings = Settings()
+    with ControllerClient(settings.controller_url) as client, _controller_errors(settings):
+        points = client.benchmarks(model, provider=provider, batch_size=batch_size, limit=limit)
+    if not points:
+        console.print(f"[yellow]No benchmarks stored for {model}.[/yellow]")
+        return
+    table = Table(title=f"{model} latency (last {len(points)})")
+    for col in ("when", "provider", "batch", "p50 ms", "p95 ms", "p99 ms", "img/s", "commit"):
+        table.add_column(col)
+    for b in reversed(points):
+        table.add_row(
+            _when(b.created_at),
+            b.provider,
+            str(b.batch_size),
+            _ms(b.p50_ms),
+            _ms(b.p95_ms),
+            _ms(b.p99_ms),
+            _ms(b.throughput_ips),
+            (b.commit or "")[:10],
+        )
+    console.print(table)
+
+
+def _sql_url(url: str | None) -> str:
+    resolved = url or Settings().sql_url
+    if not resolved:
+        err_console.print("[red]No database: set ORX_SQL_URL or pass --url.[/red]")
+        raise typer.Exit(code=2)
+    return resolved
+
+
+UrlOpt = Annotated[str | None, typer.Option("--url", help="Database URL [default: $ORX_SQL_URL]")]
+
+
+@db_app.command("upgrade")
+def db_upgrade(revision: str = "head", url: UrlOpt = None) -> None:
+    """Apply migrations up to REVISION (the controller also does this at start-up)."""
+    from orchestrix.storage.migrate import current, upgrade
+
+    target = _sql_url(url)
+    upgrade(target, revision)
+    console.print(f"Database at revision [bold]{asyncio.run(current(target))}[/bold].")
+
+
+@db_app.command("downgrade")
+def db_downgrade(revision: str, url: UrlOpt = None) -> None:
+    """Revert migrations down to REVISION (``base`` drops every table)."""
+    from orchestrix.storage.migrate import current, downgrade
+
+    target = _sql_url(url)
+    downgrade(target, revision)
+    console.print(f"Database at revision [bold]{asyncio.run(current(target))}[/bold].")
+
+
+@db_app.command("current")
+def db_current(url: UrlOpt = None) -> None:
+    """Show the database's revision and the latest one available."""
+    from orchestrix.storage.migrate import current, head
+
+    rev = asyncio.run(current(_sql_url(url)))
+    latest = head()
+    state = "[green]up to date[/green]" if rev == latest else "[yellow]needs upgrade[/yellow]"
+    console.print(f"Database at {rev or 'nothing (empty)'}; latest is {latest}: {state}")
+
+
 def _install_stop_handlers(agent: WorkerAgent) -> None:
     """First Ctrl+C/SIGTERM: finish in-flight tasks, then exit. Second: exit immediately."""
     loop = asyncio.get_running_loop()
@@ -565,7 +831,7 @@ def _print_report(view: RunView, *, verbose: bool) -> None:
     if verbose:
         for t in view.tasks:
             if t.settled and t.state != "passed" and t.stdout_tail:
-                console.rule(f"{t.plugin} {t.task_id[:8]} ({t.state})")
+                console.rule(f"{t.name or t.plugin} {t.task_id[:8]} ({t.state})")
                 console.print(t.stdout_tail, markup=False, highlight=False)
 
 

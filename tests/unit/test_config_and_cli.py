@@ -21,6 +21,26 @@ def test_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.heartbeat_ttl_s == 30
 
 
+def test_storage_urls_empty_means_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings().mongo_url is None  # Mongo is opt-in
+    monkeypatch.setenv("ORX_SQL_URL", "")
+    monkeypatch.setenv("ORX_MONGO_URL", "  ")
+    s = Settings()
+    assert s.sql_url is None and s.mongo_url is None
+
+
+def test_db_commands_migrate_and_report(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'orx.db'}"
+    before = runner.invoke(app, ["db", "current", "--url", url])
+    assert before.exit_code == 0 and "needs upgrade" in before.output
+    up = runner.invoke(app, ["db", "upgrade", "--url", url])
+    assert up.exit_code == 0, up.output
+    after = runner.invoke(app, ["db", "current", "--url", url])
+    assert "up to date" in after.output
+    down = runner.invoke(app, ["db", "downgrade", "base", "--url", url])
+    assert down.exit_code == 0 and "None" in down.output
+
+
 def test_cli_version() -> None:
     result = runner.invoke(app, ["version"])
     assert result.exit_code == 0

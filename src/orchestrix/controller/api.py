@@ -9,6 +9,14 @@ Routes::
     POST /runs/{run_id}/cancel   skip the run's remaining tasks
     GET  /workers                workers with a live heartbeat
 
+    from long-term storage (503 if that store isn't configured):
+    GET  /runs/{run_id}/attempts             every attempt, raw (Mongo)
+    GET  /runs/{run_id}/tasks/{task}/log     an attempt's output (Mongo); task id or name
+    GET  /history/runs                       runs, newest first (SQL)
+    GET  /history/tasks?suite=&name=         one task across runs (SQL)
+    GET  /history/flaky                      tasks that both passed and failed recently (SQL)
+    GET  /history/benchmarks?model=          latency trend of a model (SQL)
+
 Start it with ``orx controller`` (uvicorn). The app keeps no state of its own beyond the
 runs it is following: run records live in the store, so a restarted controller picks up
 where it left off.
@@ -17,22 +25,28 @@ where it left off.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from redis.asyncio import Redis
 
 from orchestrix import __version__
 from orchestrix.config import Settings
 from orchestrix.controller.run_tracker import InvalidTransitionError, RunTracker
 from orchestrix.controller.schemas import (
+    AttemptRecord,
+    BenchmarkPoint,
+    FlakyTask,
     Health,
     RunAccepted,
+    RunHistory,
     RunSummary,
     RunView,
     SubmitRun,
+    TaskHistory,
     WorkersView,
 )
 from orchestrix.controller.store import RedisRunStore, RunStore
@@ -40,6 +54,7 @@ from orchestrix.models import Suite
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.queue.base import TaskQueue
 from orchestrix.queue.redis_streams import RedisStreamsQueue
+from orchestrix.storage import MongoStorage, SqlStorage, Storage
 
 log = logging.getLogger(__name__)
 
@@ -63,14 +78,27 @@ def check_suite(suite: Suite, registry: PluginRegistry) -> tuple[list[str], list
     return errors, warnings
 
 
+async def stored[T](query: Awaitable[T]) -> T:
+    """Await a storage query; a database that is down is a 503, not a 500."""
+    try:
+        return await query
+    except Exception as exc:
+        log.exception("storage query failed")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, detail=f"storage unavailable: {exc}"
+        ) from exc
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     queue: TaskQueue | None = None,
     store: RunStore | None = None,
     registry: PluginRegistry | None = None,
+    storage: Storage | None = None,
 ) -> FastAPI:
-    """Build the app. Tests inject an in-memory queue/store; by default both use Redis."""
+    """Build the app. Tests inject an in-memory queue/store; by default both use Redis, and
+    long-term storage comes from ``ORX_SQL_URL`` / ``ORX_MONGO_URL``."""
     settings = settings or Settings()
     registry = registry or PluginRegistry.from_entry_points(extra=settings.extra_plugins)
 
@@ -89,9 +117,16 @@ def create_app(
             s = s or RedisRunStore(
                 owned, prefix=settings.redis_prefix, ttl_s=settings.results_ttl_s
             )
-        tracker = RunTracker(q, s)
+        stores = storage if storage is not None else Storage.from_settings(settings)
+        if stores.sql is not None and stores.sql.auto_migrate:
+            try:
+                await stores.sql.migrate()
+            except Exception as exc:  # retried on first use; keep serving meanwhile
+                log.error("could not migrate the SQL database (will retry): %s", exc)
+        tracker = RunTracker(q, s, sinks=stores.sinks)
         app.state.queue = q
         app.state.tracker = tracker
+        app.state.storage = stores
         try:
             await tracker.start()
         except Exception:
@@ -101,6 +136,8 @@ def create_app(
             yield
         finally:
             await tracker.stop()
+            if storage is None:
+                await stores.close()
             if owned is not None:
                 await owned.aclose()
 
@@ -110,6 +147,26 @@ def create_app(
         tracker: RunTracker = request.app.state.tracker
         return tracker
 
+    def storage_of(request: Request) -> Storage:
+        stores: Storage = request.app.state.storage
+        return stores
+
+    def sql_of(request: Request) -> SqlStorage:
+        if (sql := storage_of(request).sql) is None:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="SQL storage is not configured (set ORX_SQL_URL on the controller)",
+            )
+        return sql
+
+    def mongo_of(request: Request) -> MongoStorage:
+        if (mongo := storage_of(request).mongo) is None:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Mongo storage is not configured (set ORX_MONGO_URL on the controller)",
+            )
+        return mongo
+
     @app.get("/health", response_model=Health)
     async def health(request: Request) -> Health:
         tracker = tracker_of(request)
@@ -118,7 +175,13 @@ def create_app(
             ok = True
         except Exception:
             ok = False
-        return Health(status="ok" if ok else "degraded", queue=ok, active_runs=tracker.active_runs)
+        stores = await storage_of(request).health()
+        return Health(
+            status="ok" if ok and all(stores.values()) else "degraded",
+            queue=ok,
+            active_runs=tracker.active_runs,
+            storage=stores,
+        )
 
     @app.post("/runs", response_model=RunAccepted, status_code=status.HTTP_201_CREATED)
     async def submit(body: SubmitRun, request: Request) -> RunAccepted:
@@ -126,7 +189,7 @@ def create_app(
         if errors:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=errors)
         try:
-            run = await tracker_of(request).submit(body.suite)
+            run = await tracker_of(request).submit(body.suite, commit=body.commit)
         except Exception as exc:
             log.exception("could not enqueue %s", body.suite.name)
             raise HTTPException(
@@ -142,10 +205,68 @@ def create_app(
 
     @app.get("/runs/{run_id}", response_model=RunView)
     async def get_run(run_id: str, request: Request) -> RunView:
-        record = await tracker_of(request).get(run_id)
+        record: RunView | None = await tracker_of(request).get(run_id)
+        if record is None and (sql := storage_of(request).sql) is not None:
+            record = await stored(sql.run_view(run_id))  # expired from Redis; still in SQL
         if record is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"no run {run_id}")
         return record
+
+    @app.get("/runs/{run_id}/attempts", response_model=list[AttemptRecord])
+    async def attempts(
+        run_id: str, request: Request, task_id: str | None = None
+    ) -> list[AttemptRecord]:
+        return await stored(mongo_of(request).attempts(run_id, task_id=task_id))
+
+    @app.get("/runs/{run_id}/tasks/{task}/log", response_class=PlainTextResponse)
+    async def task_log(
+        run_id: str, task: str, request: Request, attempt: Annotated[int | None, Query(ge=0)] = None
+    ) -> str:
+        text = await stored(mongo_of(request).log(run_id, task, attempt=attempt))
+        if text is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, detail=f"no stored output for {task} in run {run_id}"
+            )
+        return text
+
+    @app.get("/history/runs", response_model=list[RunHistory])
+    async def history_runs(
+        request: Request,
+        suite: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 20,
+    ) -> list[RunHistory]:
+        return await stored(sql_of(request).recent_runs(suite=suite, limit=limit))
+
+    @app.get("/history/tasks", response_model=list[TaskHistory])
+    async def history_tasks(
+        request: Request,
+        suite: str,
+        name: str,
+        limit: Annotated[int, Query(ge=1, le=500)] = 20,
+    ) -> list[TaskHistory]:
+        return await stored(sql_of(request).task_history(suite, name, limit=limit))
+
+    @app.get("/history/flaky", response_model=list[FlakyTask])
+    async def history_flaky(
+        request: Request,
+        suite: str | None = None,
+        window: Annotated[int, Query(ge=2, le=500)] = 20,
+    ) -> list[FlakyTask]:
+        return await stored(sql_of(request).flaky(suite=suite, window=window))
+
+    @app.get("/history/benchmarks", response_model=list[BenchmarkPoint])
+    async def history_benchmarks(
+        request: Request,
+        model: str,
+        provider: str | None = None,
+        batch_size: Annotated[int | None, Query(ge=1)] = None,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 30,
+    ) -> list[BenchmarkPoint]:
+        return await stored(
+            sql_of(request).benchmark_trend(
+                model, provider=provider, batch_size=batch_size, limit=limit
+            )
+        )
 
     @app.post("/runs/{run_id}/cancel", response_model=RunView)
     async def cancel(run_id: str, request: Request) -> RunView:

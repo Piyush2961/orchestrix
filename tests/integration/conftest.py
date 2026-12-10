@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -52,6 +53,85 @@ def redis_url() -> Iterator[str]:
         yield f"redis://{host}:{port}/0"
     finally:
         container.stop()
+
+
+def _container_or_skip(what: str, start: Callable[[], Any]) -> Any:
+    _point_docker_at_colima()
+    try:
+        return start()
+    except Exception as exc:
+        pytest.skip(
+            f"no {what} for integration tests "
+            f"(set ORX_TEST_{what.upper()}_URL or start Docker): {exc}"
+        )
+
+
+@pytest.fixture(scope="session")
+def mongo_server() -> Iterator[str]:
+    """A MongoDB URL: ``ORX_TEST_MONGO_URL`` or a ``mongo:7`` container."""
+    if url := os.environ.get("ORX_TEST_MONGO_URL"):
+        yield url
+        return
+
+    def start() -> Any:
+        from testcontainers.community.mongodb import MongoDbContainer
+
+        return MongoDbContainer("mongo:7").start()
+
+    container = _container_or_skip("Mongo", start)
+    try:
+        yield container.get_connection_url()
+    finally:
+        container.stop()
+
+
+@pytest.fixture
+def mongo_db(mongo_server: str) -> Iterator[str]:
+    """A database of this test's own, dropped afterwards."""
+    from pymongo import MongoClient
+
+    name = f"orxtest_{uuid.uuid4().hex[:10]}"
+    yield name
+    client: MongoClient[dict[str, Any]] = MongoClient(mongo_server)
+    client.drop_database(name)
+    client.close()
+
+
+@pytest.fixture(scope="session")
+def postgres_server() -> Iterator[str]:
+    """A PostgreSQL URL: ``ORX_TEST_POSTGRES_URL`` or a ``postgres:16-alpine`` container."""
+    if url := os.environ.get("ORX_TEST_POSTGRES_URL"):
+        yield url
+        return
+
+    def start() -> Any:
+        from testcontainers.community.postgres import PostgresContainer
+
+        return PostgresContainer("postgres:16-alpine", driver=None).start()
+
+    container = _container_or_skip("Postgres", start)
+    try:
+        yield container.get_connection_url()
+    finally:
+        container.stop()
+
+
+@pytest.fixture
+async def postgres_url(postgres_server: str) -> AsyncIterator[str]:
+    """A fresh, empty database on the server, dropped after the test."""
+    import asyncpg
+    from sqlalchemy.engine import make_url
+
+    server = make_url(postgres_server)
+    name = f"orxtest_{uuid.uuid4().hex[:10]}"
+    dsn = server.set(drivername="postgresql").render_as_string(hide_password=False)
+    admin = await asyncpg.connect(dsn)
+    try:
+        await admin.execute(f'CREATE DATABASE "{name}"')
+        yield server.set(database=name).render_as_string(hide_password=False)
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    finally:
+        await admin.close()
 
 
 @pytest.fixture
@@ -112,13 +192,19 @@ def controller_url() -> str:
 
 
 @pytest.fixture
-def worker_env(redis_url: str, prefix: str, controller_url: str) -> dict[str, str]:
-    """Environment for every orx subprocess (workers, controller, CLI) of one test."""
+def worker_env(redis_url: str, prefix: str, controller_url: str, tmp_path: Path) -> dict[str, str]:
+    """Environment for every orx subprocess (workers, controller, CLI) of one test.
+
+    The controller stores runs in a SQLite file of the test's own (tests that need Mongo or
+    Postgres set ``ORX_MONGO_URL`` / ``ORX_SQL_URL`` themselves).
+    """
     return {
         **os.environ,
         "ORX_REDIS_URL": redis_url,
         "ORX_REDIS_PREFIX": prefix,
         "ORX_CONTROLLER_URL": controller_url,
+        "ORX_SQL_URL": f"sqlite:///{tmp_path / 'orx.db'}",
+        "ORX_MONGO_URL": "",
         "COLUMNS": "200",
         **FAST_WORKER_ENV,
     }

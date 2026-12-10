@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from orchestrix.controller.api import create_app
 from orchestrix.controller.store import InMemoryRunStore
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.queue import InMemoryQueue
+from orchestrix.storage import SqlStorage, Storage
 from orchestrix.worker.agent import WorkerAgent
 from tests.unit.test_worker_agent import FakeExecutor
 
@@ -45,12 +47,15 @@ def queue() -> InMemoryQueue:
 
 
 @pytest.fixture
-def http(queue: InMemoryQueue, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+def http(
+    queue: InMemoryQueue, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[TestClient]:
     app = create_app(
         Settings(),
         queue=queue,
         store=InMemoryRunStore(),
         registry=PluginRegistry.from_entry_points(),
+        storage=Storage(sql=SqlStorage(f"sqlite:///{tmp_path / 'orx.db'}")),
     )
     with TestClient(app) as tc:
         monkeypatch.setattr(cli, "ControllerClient", lambda _url: InProcessClient(tc))
@@ -162,3 +167,46 @@ def test_unreachable_controller_exits_2(suite_file: Path, monkeypatch: pytest.Mo
         result = runner.invoke(cli.app, args)
         assert result.exit_code == 2, (args, result.output)
         assert "Cannot reach the controller" in result.output
+
+
+def test_history_commands_query_sql(
+    http: TestClient, queue: InMemoryQueue, suite_file: Path
+) -> None:
+    agent = start_worker(http, queue)
+    try:
+        result = runner.invoke(cli.app, ["run", str(suite_file), "--commit", "cafe1234"])
+    finally:
+        agent.stop()
+    assert result.exit_code == 0, result.output
+    run_id = http.get("/runs").json()[0]["run_id"]
+
+    def stored() -> bool:
+        runs = http.get("/history/runs").json()
+        return bool(runs and runs[0]["state"] == "completed")
+
+    deadline = time.monotonic() + 5
+    while not stored() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    runs = runner.invoke(cli.app, ["history", "runs"])
+    assert run_id in runs.output and "cafe1234" in runs.output and "3/3" in runs.output
+    task = runner.invoke(cli.app, ["history", "task", "cli-demo", "shell-1[1]"])
+    assert "passed" in task.output and run_id[:12] in task.output
+    flaky = runner.invoke(cli.app, ["history", "flaky"])
+    assert "No flaky tasks" in flaky.output
+    bench = runner.invoke(cli.app, ["history", "bench", "squeezenet"])
+    assert "No benchmarks" in bench.output
+
+
+def test_mongo_commands_explain_when_mongo_is_off(http: TestClient) -> None:
+    result = runner.invoke(cli.app, ["attempts", "some-run"])
+    assert result.exit_code == 1
+    assert "ORX_MONGO_URL" in result.output
+
+
+def test_commit_is_detected_from_ci_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_SHA", "f00d")
+    assert cli._detect_commit() == "f00d"
+    monkeypatch.delenv("GITHUB_SHA")
+    monkeypatch.setenv("GIT_COMMIT", "beef")
+    assert cli._detect_commit() == "beef"

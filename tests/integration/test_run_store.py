@@ -37,6 +37,10 @@ async def test_save_get_recent_and_active(redis_url: str, prefix: str) -> None:
         spec = b.record.specs[0]
         b.apply(TaskResult.for_spec(spec, status="passed", worker_id="w"))
         await store.save(b.record)
+        # settled, but its results aren't in long-term storage yet: still resumed on restart
+        assert sorted(r.run_id for r in await store.active()) == ["a", "b"]
+        b.record.archive_dirty = False  # now stored
+        await store.save(b.record)
         assert [r.run_id for r in await store.active()] == ["a"]
         assert 0 < await redis.ttl(store.key("a")) <= 60
 

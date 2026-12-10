@@ -90,9 +90,12 @@ class TaskQueue(ABC):
 
     @abstractmethod
     async def read_results(
-        self, run_id: str, cursor: str = "0", *, block_ms: int = 1000
+        self, run_id: str, cursor: str = "0", *, block_ms: int | None = 1000
     ) -> tuple[list[TaskResult], str]:
-        """Results of ``run_id`` published after ``cursor``. Returns them and the new cursor."""
+        """Results of ``run_id`` published after ``cursor``. Returns them and the new cursor.
+
+        Waits up to ``block_ms`` for the first one; ``None`` returns at once.
+        """
 
     @abstractmethod
     async def cancel_run(self, run_id: str) -> None:

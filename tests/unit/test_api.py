@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,6 +17,7 @@ from orchestrix.controller.store import InMemoryRunStore
 from orchestrix.models import Suite
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.queue import InMemoryQueue
+from orchestrix.storage import SqlStorage, Storage
 from orchestrix.worker.agent import WorkerAgent
 from tests.unit.test_worker_agent import FakeExecutor
 
@@ -31,12 +33,13 @@ def queue() -> InMemoryQueue:
 
 
 @pytest.fixture
-def app(queue: InMemoryQueue) -> FastAPI:
+def app(queue: InMemoryQueue, tmp_path: Path) -> FastAPI:
     return create_app(
         Settings(),
         queue=queue,
         store=InMemoryRunStore(),
         registry=PluginRegistry.from_entry_points(),
+        storage=Storage(sql=SqlStorage(f"sqlite:///{tmp_path / 'orx.db'}")),
     )
 
 
@@ -58,7 +61,12 @@ async def eventually(predicate: Callable[[], Any], limit_s: float = 5.0) -> None
 async def test_health(client: httpx.AsyncClient) -> None:
     r = await client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "queue": True, "active_runs": 0}
+    assert r.json() == {
+        "status": "ok",
+        "queue": True,
+        "active_runs": 0,
+        "storage": {"sql": True},
+    }
 
 
 async def test_submit_returns_run_id_and_run_progresses(
@@ -158,3 +166,99 @@ def test_check_suite_separates_errors_from_warnings() -> None:
     errors, warnings = check_suite(suite, PluginRegistry.from_entry_points())
     assert len(errors) == 1 and errors[0].startswith("task #2")
     assert len(warnings) == 1 and "task #3" in warnings[0]
+
+
+# --------------------------------------------------------------------------- storage
+
+
+async def run_to_completion(client: httpx.AsyncClient, queue: InMemoryQueue) -> str:
+    run_id: str = (await client.post("/runs", json={"suite": SUITE, "commit": "abc"})).json()[
+        "run_id"
+    ]
+    agent = WorkerAgent(queue, FakeExecutor(), worker_id="w1", block_ms=20)
+    task = asyncio.create_task(agent.run())
+
+    async def stored() -> bool:
+        runs = (await client.get("/history/runs")).json()
+        return bool(runs and runs[0]["state"] == "completed")
+
+    try:
+        await eventually(stored)
+    finally:
+        agent.stop()
+        await task
+    return run_id
+
+
+async def test_history_endpoints_read_sql(client: httpx.AsyncClient, queue: InMemoryQueue) -> None:
+    run_id = await run_to_completion(client, queue)
+
+    [run] = (await client.get("/history/runs", params={"suite": "api"})).json()
+    assert (run["run_id"], run["passed"], run["commit"]) == (run_id, 3, "abc")
+    assert (await client.get("/history/runs", params={"suite": "other"})).json() == []
+
+    tasks = (
+        await client.get("/history/tasks", params={"suite": "api", "name": "shell-1[2]"})
+    ).json()
+    assert [(t["run_id"], t["status"]) for t in tasks] == [(run_id, "passed")]
+    assert (await client.get("/history/flaky")).json() == []
+    r = await client.get("/history/benchmarks", params={"model": "squeezenet"})
+    assert r.status_code == 200 and r.json() == []
+    assert (await client.get("/history/tasks")).status_code == 422  # suite and name required
+
+
+async def test_finished_run_falls_back_to_sql_once_gone_from_the_store(
+    app: FastAPI, client: httpx.AsyncClient, queue: InMemoryQueue
+) -> None:
+    run_id = await run_to_completion(client, queue)
+    await eventually(lambda: _idle(app))
+    app.state.tracker.store.records.clear()  # the Redis record expired
+    r = await client.get(f"/runs/{run_id}")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"]["state"] == "completed" and len(body["tasks"]) == 3
+    assert body["commit"] == "abc"
+
+
+async def _idle(app: FastAPI) -> bool:
+    return bool(app.state.tracker.active_runs == 0)
+
+
+async def test_mongo_endpoints_are_503_when_mongo_is_not_configured(
+    client: httpx.AsyncClient,
+) -> None:
+    r = await client.get("/runs/x/attempts")
+    assert r.status_code == 503 and "ORX_MONGO_URL" in r.json()["detail"]
+    assert (await client.get("/runs/x/tasks/t/log")).status_code == 503
+
+
+async def test_history_is_503_without_sql(queue: InMemoryQueue) -> None:
+    app = create_app(
+        Settings(),
+        queue=queue,
+        store=InMemoryRunStore(),
+        registry=PluginRegistry.from_entry_points(),
+        storage=Storage(),
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as c,
+    ):
+        r = await c.get("/history/runs")
+        assert r.status_code == 503 and "ORX_SQL_URL" in r.json()["detail"]
+        assert (await c.get("/health")).json()["storage"] == {}
+
+
+async def test_database_outage_is_503_and_degraded_health(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    sql = app.state.storage.sql
+    app.state.storage.sql = SqlStorage("postgresql://u:p@127.0.0.1:1/none", auto_migrate=False)
+    try:
+        r = await client.get("/history/runs")
+        assert r.status_code == 503 and "storage unavailable" in r.json()["detail"]
+        health = (await client.get("/health")).json()
+        assert health["status"] == "degraded" and health["storage"] == {"sql": False}
+    finally:
+        await app.state.storage.sql.close()
+        app.state.storage.sql = sql

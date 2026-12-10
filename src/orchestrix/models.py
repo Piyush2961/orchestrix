@@ -40,6 +40,8 @@ class TaskSpec(BaseModel):
     task_id: str = Field(default_factory=_new_id)
     run_id: str
     plugin: str
+    #: Stable identity of the task across runs of a suite (history, flaky detection, reports).
+    name: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
     timeout_s: int = Field(default=300, gt=0)
     max_retries: int = Field(default=2, ge=0)
@@ -65,6 +67,8 @@ class TaskResult(BaseModel):
     worker_id: str
     attempt: int = 0
     metrics: dict[str, float] = Field(default_factory=dict)
+    #: String facts about the run, e.g. ``provider``, ``model``, ``os`` (metrics are numbers).
+    labels: dict[str, str] = Field(default_factory=dict)
     stdout_tail: str = ""
     error: str | None = None
     #: False when the worker scheduled another attempt; only a final result settles a task.
@@ -161,6 +165,8 @@ class SuiteTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plugin: str = Field(min_length=1)
+    #: Defaults to ``<plugin>-<position>``; repeats get ``[1]``, ``[2]``, ... appended.
+    name: str | None = Field(default=None, min_length=1, max_length=150)
     params: dict[str, Any] = Field(default_factory=dict)
     timeout_s: int | None = Field(default=None, gt=0)
     max_retries: int | None = Field(default=None, ge=0)
@@ -178,6 +184,19 @@ class Suite(BaseModel):
     defaults: TaskDefaults = Field(default_factory=TaskDefaults)
     tasks: list[SuiteTask] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def _unique_names(self) -> Self:
+        seen: set[str] = set()
+        for name in self.task_names():
+            if name in seen:
+                raise ValueError(f"duplicate task name {name!r}; task names must be unique")
+            seen.add(name)
+        return self
+
+    def task_names(self) -> list[str]:
+        """The base name of each suite entry (before repeat suffixes)."""
+        return [t.name or f"{t.plugin}-{i}" for i, t in enumerate(self.tasks, start=1)]
+
     @classmethod
     def from_yaml(cls, path: str | Path) -> Suite:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
@@ -188,12 +207,13 @@ class Suite(BaseModel):
     def to_task_groups(self, run_id: str) -> list[list[TaskSpec]]:
         """Expand each suite task into its ``repeat`` concrete TaskSpecs, applying defaults."""
         groups: list[list[TaskSpec]] = []
-        for task in self.tasks:
+        for task, name in zip(self.tasks, self.task_names(), strict=True):
             groups.append(
                 [
                     TaskSpec(
                         run_id=run_id,
                         plugin=task.plugin,
+                        name=f"{name}[{r}]" if task.repeat > 1 else name,
                         params=dict(task.params),
                         timeout_s=task.timeout_s or self.defaults.timeout_s,
                         max_retries=(
@@ -203,7 +223,7 @@ class Suite(BaseModel):
                         ),
                         tags=list(task.tags if task.tags is not None else self.defaults.tags),
                     )
-                    for _ in range(task.repeat)
+                    for r in range(1, task.repeat + 1)
                 ]
             )
         return groups

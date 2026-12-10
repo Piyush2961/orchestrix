@@ -15,6 +15,8 @@ TaskState = Literal["queued", "retrying", "passed", "failed", "error", "timeout"
 
 class SubmitRun(BaseModel):
     suite: Suite
+    #: The code revision under test (``orx run`` fills it from CI variables or ``git``).
+    commit: str | None = Field(default=None, max_length=64)
 
 
 class RunAccepted(BaseModel):
@@ -26,6 +28,7 @@ class RunAccepted(BaseModel):
 class TaskView(BaseModel):
     task_id: str
     plugin: str
+    name: str = ""
     tags: list[str] = Field(default_factory=list)
     stream_tag: str | None = None  # the tagged stream it was routed to (None: shared stream)
     state: TaskState = "queued"
@@ -35,6 +38,7 @@ class TaskView(BaseModel):
     duration_ms: float | None = None
     error: str | None = None
     metrics: dict[str, float] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=dict)
     stdout_tail: str = ""
 
     @property
@@ -49,6 +53,7 @@ class RunView(BaseModel):
     sharding: ShardingStrategy
     status: RunStatus
     tasks: list[TaskView]
+    commit: str | None = None
 
     @property
     def run_id(self) -> str:
@@ -65,6 +70,35 @@ class RunRecord(RunView):
 
     specs: list[TaskSpec] = Field(default_factory=list)
     cursor: str = "0"
+    #: How far the results stream has been written to long-term storage (Mongo/SQL), and
+    #: whether the run's own row needs writing again (state changed since the last write).
+    archive_cursor: str = "0"
+    archive_dirty: bool = True
+
+    @property
+    def settled(self) -> bool:
+        return self.status.done >= self.status.total
+
+    @property
+    def archived(self) -> bool:
+        return not self.archive_dirty and not cursor_before(self.archive_cursor, self.cursor)
+
+    @property
+    def needs_following(self) -> bool:
+        """Unsettled tasks, or results not yet in long-term storage."""
+        return not self.settled or not self.archived
+
+
+def cursor_before(a: str, b: str) -> bool:
+    """Whether results-stream cursor ``a`` is earlier than ``b``.
+
+    Works for Redis stream ids (``<ms>-<seq>``) and the in-memory queue's plain offsets.
+    """
+
+    def key(c: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in c.split("-"))
+
+    return key(a) < key(b)
 
 
 class RunSummary(BaseModel):
@@ -98,3 +132,88 @@ class Health(BaseModel):
     status: Literal["ok", "degraded"]
     queue: bool
     active_runs: int
+    storage: dict[str, bool] = Field(default_factory=dict)  # {"sql": True, "mongo": False}
+
+
+# --------------------------------------------------------------------------- history (storage)
+
+
+class RunHistory(BaseModel):
+    """A run as stored in SQL."""
+
+    run_id: str
+    suite: str
+    state: RunState
+    commit: str | None
+    total: int
+    passed: int
+    failed: int
+    errored: int
+    skipped: int
+    created_at: datetime
+    finished_at: datetime | None
+
+
+class TaskHistory(BaseModel):
+    """One task's final result in one run, newest first."""
+
+    run_id: str
+    task_id: str
+    name: str
+    plugin: str
+    status: TaskStatus
+    attempts: int
+    duration_ms: float | None
+    worker_id: str | None
+    error: str | None
+    commit: str | None
+    run_created_at: datetime
+
+
+class FlakyTask(BaseModel):
+    """A task whose outcome isn't a function of the code: it both passed and failed recently,
+    or needed a retry to pass."""
+
+    suite: str
+    name: str
+    runs: int
+    passed: int
+    not_passed: int
+    passed_on_retry: int
+    flips: int  # status changes between consecutive runs, oldest to newest
+    mixed_commits: list[str]  # commits on which it both passed and failed
+
+
+class BenchmarkPoint(BaseModel):
+    run_id: str
+    task_id: str
+    model: str
+    provider: str
+    batch_size: int
+    p50_ms: float | None
+    p95_ms: float | None
+    p99_ms: float | None
+    mean_ms: float | None
+    throughput_ips: float | None
+    commit: str | None
+    created_at: datetime
+
+
+class AttemptRecord(BaseModel):
+    """One attempt of a task as stored raw in Mongo (``task_results``)."""
+
+    run_id: str
+    task_id: str
+    name: str
+    plugin: str
+    attempt: int
+    final: bool
+    status: TaskStatus
+    worker_id: str
+    started_at: datetime
+    finished_at: datetime
+    duration_ms: float
+    metrics: dict[str, float] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=dict)
+    error: str | None = None
+    stdout_tail: str = ""

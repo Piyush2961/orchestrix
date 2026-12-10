@@ -40,7 +40,9 @@ class RunReport:
         """The same shape the controller reports, so one printer serves both paths."""
         tasks: list[TaskView] = []
         for spec in self.specs:
-            view = TaskView(task_id=spec.task_id, plugin=spec.plugin, tags=spec.tags)
+            view = TaskView(
+                task_id=spec.task_id, plugin=spec.plugin, name=spec.name, tags=spec.tags
+            )
             if (r := self.results.get(spec.task_id)) is not None:
                 view.state = view.last_status = r.status
                 view.attempts = self.attempts.get(spec.task_id, r.attempt + 1)
@@ -48,6 +50,7 @@ class RunReport:
                 view.duration_ms = r.duration_ms
                 view.error = r.error
                 view.metrics = dict(r.metrics)
+                view.labels = dict(r.labels)
                 view.stdout_tail = r.stdout_tail
             tasks.append(view)
         return RunView(

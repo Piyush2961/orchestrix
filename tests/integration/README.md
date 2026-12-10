@@ -1,8 +1,10 @@
 # Integration tests
 
-Marked `@pytest.mark.integration`; they need a real Redis. The `redis_url` fixture uses
-`ORX_TEST_REDIS_URL` if set, otherwise starts `redis:7-alpine` with testcontainers (Docker or
-Colima). Without either, these tests are skipped.
+Marked `@pytest.mark.integration`; they need a real Redis, and the storage tests a real MongoDB
+and PostgreSQL. Each fixture uses `ORX_TEST_REDIS_URL` / `ORX_TEST_MONGO_URL` /
+`ORX_TEST_POSTGRES_URL` if set, otherwise starts `redis:7-alpine` / `mongo:7` /
+`postgres:16-alpine` with testcontainers (Docker or Colima). Without either, those tests are
+skipped. Every test gets its own Redis key prefix, Mongo database and Postgres database.
 
 ```bash
 uv run pytest -m integration                                     # testcontainers
@@ -24,6 +26,11 @@ What they cover:
   controller killed mid-run resumes the run on restart; `orx cancel` skips queued tasks; an
   unreachable controller exits `2`.
 - `test_run_store.py`: `RedisRunStore` save/get/recent/active and expiry pruning.
+- `test_storage.py`: Alembic migrations on PostgreSQL match the models; upserts, flaky
+  detection (window function) and benchmark trends on PostgreSQL; Mongo keeps each attempt once,
+  chunks logs and finds them by task id or name; end to end, a controller backed by Postgres and
+  Mongo runs a suite with a timed-out-then-passed task, and `orx history`, `orx attempts` and
+  `orx logs` find it in both stores.
 
 The distributed and chaos tests also start a controller (`controller` fixture), on a free port
-with logs in `tmp_path/controller-N.log`.
+with logs in `tmp_path/controller-N.log`, storing runs in a SQLite file under `tmp_path`.

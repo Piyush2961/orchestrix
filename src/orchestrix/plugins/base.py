@@ -52,6 +52,7 @@ class PluginOutcome(BaseModel):
 
     status: TaskStatus
     metrics: dict[str, float] = Field(default_factory=dict)
+    labels: dict[str, str] = Field(default_factory=dict)
     stdout_tail: str = ""
     error: str | None = None
 

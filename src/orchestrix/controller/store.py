@@ -1,7 +1,8 @@
 """Where the controller keeps run records, so runs survive a controller restart.
 
-Phase 6 adds long-term result storage (Mongo/SQL); this store only holds what the controller
-needs to answer ``orx status`` and to resume following unfinished runs.
+Long-term results live in Mongo/SQL (``orchestrix.storage``); this store only holds what the
+controller needs to answer ``orx status`` and to resume following unfinished runs. Records
+expire with the run's results stream.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ from orchestrix.controller.schemas import RunRecord
 
 
 def _is_active(record: RunRecord) -> bool:
-    """Still has tasks without a final result (cancelled runs wait for their skips too)."""
-    return record.status.done < record.status.total
+    """Still has tasks without a final result (cancelled runs wait for their skips too), or
+    results not yet written to long-term storage."""
+    return record.needs_following
 
 
 class RunStore(ABC):
@@ -33,7 +35,7 @@ class RunStore(ABC):
 
     @abstractmethod
     async def active(self) -> list[RunRecord]:
-        """Runs that still have unsettled tasks."""
+        """Runs that still have unsettled tasks or unstored results."""
 
 
 class InMemoryRunStore(RunStore):

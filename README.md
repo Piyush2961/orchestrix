@@ -4,9 +4,10 @@ Distributed, plugin-based Python automation framework: splits automation jobs (t
 ONNX Runtime benchmarks) across worker machines, runs them in parallel with retries and timeouts,
 stores results in MongoDB and SQL, and publishes reports to Jenkins and GitHub.
 
-> Status: **Phase 5**: FastAPI controller and an `orx` CLI that talks to it, on top of the
-> Phase 4 fault tolerance (heartbeats, leases, retries), the Phase 3 Redis Streams workers and
-> the Phase 2 plugin system.
+> Status: **Phase 6**: results stored in MongoDB (raw attempts and output) and SQL (run/task
+> summaries, flaky-test and benchmark history, Alembic migrations), on top of the Phase 5
+> controller and CLI, Phase 4 fault tolerance, Phase 3 Redis Streams workers and the Phase 2
+> plugin system.
 
 ## Quickstart
 
@@ -44,12 +45,20 @@ commands exit `2`. `orx run --local` still runs a suite in-process with no infra
 
 | Endpoint | |
 |---|---|
-| `GET /health` | `ok`, or `degraded` when Redis is unreachable; number of active runs |
+| `GET /health` | `ok`, or `degraded` when Redis or a configured store is unreachable; active runs; `storage: {"sql": true, "mongo": true}` |
 | `POST /runs` | body `{"suite": {...}}` → `201 {run_id, total, warnings}`; `422` listing every problem (invalid suite, bad plugin params); unknown plugins are only warnings |
 | `GET /runs?limit=20` | recent runs, newest first |
-| `GET /runs/{run_id}` | run status, counts and per-task state (`queued`, `retrying`, `passed`, …) |
+| `GET /runs/{run_id}` | run status, counts and per-task state (`queued`, `retrying`, `passed`, …); falls back to SQL once the Redis record has expired |
 | `POST /runs/{run_id}/cancel` | `409` if the run already finished |
 | `GET /workers` | live workers (from heartbeats) |
+| `GET /runs/{run_id}/attempts` | every attempt of every task, raw (Mongo) |
+| `GET /runs/{run_id}/tasks/{task}/log?attempt=` | an attempt's captured output (Mongo); task id or name |
+| `GET /history/runs?suite=&limit=` | stored runs, newest first (SQL) |
+| `GET /history/tasks?suite=&name=` | one task across runs (SQL) |
+| `GET /history/flaky?suite=&window=20` | flaky tasks (SQL, below) |
+| `GET /history/benchmarks?model=&provider=&batch_size=` | latency trend of a model (SQL) |
+
+The storage endpoints answer `503` when that store isn't configured or is down.
 
 Interactive docs are at `/docs`. Pieces (`src/orchestrix/controller/`):
 
@@ -67,7 +76,8 @@ Interactive docs are at `/docs`. Pieces (`src/orchestrix/controller/`):
 - `store.py`: runs are persisted in Redis (`orx:run:<id>`, indexed by `orx:runs` and
   `orx:runs:active`) together with the results-stream cursor. A restarted controller resumes
   every active run from its cursor, and re-enqueues a run it crashed while submitting (duplicates
-  are harmless under at-least-once delivery). Phase 6 adds MongoDB/SQL history.
+  are harmless under at-least-once delivery). Records expire with the results stream (7 days);
+  long-term history is in SQL and Mongo (next section).
 - Cancel sets `orx:cancelled:<run_id>`; workers then publish a final `skipped` result ("run
   cancelled") for that run's tasks instead of running them. Tasks already running finish.
 
@@ -101,6 +111,63 @@ Try it: start the controller and two workers, `orx run examples/suites/chaos_dem
 mid-run. All 8 tasks still pass; the survivor logs `reclaimed task … (delivery #2)`. With
 default settings recovery takes about 30 s. Set `ORX_HEARTBEAT_INTERVAL_S=1 ORX_HEARTBEAT_TTL_S=3
 ORX_RECLAIM_GRACE_S=4` on the workers to see it in a few seconds.
+
+## Storage (MongoDB + SQL)
+
+The controller writes each run to long-term storage while it follows it, so workers never
+need database credentials. Two stores, because they answer different questions:
+
+- **MongoDB** takes whatever a plugin produced, schema-less: `task_results` has one document per
+  `(task_id, attempt)`, retried attempts included (the full result with `metrics`, `labels`,
+  `stdout_tail`, plus suite, task name, commit), indexed on `{run_id, status}`. `task_logs` holds
+  each attempt's output in chunks.
+- **SQL** (SQLAlchemy 2.0 async; SQLite locally, PostgreSQL in Docker) holds structured
+  summaries for joins and history: `runs`, `tasks` (each task's final result) and `benchmarks`
+  (one row per model × provider × batch size, from latency metrics). The repositories
+  (`RunRepository`, `TaskRepository`, `BenchmarkRepository` in `storage/sql.py`) hide SQLAlchemy
+  from the rest of the code.
+
+```bash
+export ORX_SQL_URL=postgresql://orx:orx@localhost:5432/orx   # default: sqlite:///./orchestrix.db
+export ORX_MONGO_URL=mongodb://localhost:27017                # default: off
+uv run orx controller                     # applies migrations at start-up (ORX_SQL_AUTO_MIGRATE)
+
+uv run orx history runs --suite nightly   # stored runs                       (SQL)
+uv run orx history task nightly unit[2]   # one task across runs              (SQL)
+uv run orx history flaky --window 20      # flaky tasks                       (SQL)
+uv run orx history bench squeezenet -p DmlExecutionProvider -b 1   # p50/p95 trend (SQL)
+uv run orx attempts <run_id>              # every attempt, retries included   (Mongo)
+uv run orx logs <run_id> unit[2] -a 0     # an attempt's output               (Mongo)
+uv run orx db upgrade | current | downgrade <rev>   # migrations, without the controller
+```
+
+How it stays correct:
+
+- **Idempotent writes.** Results are at-least-once, and the controller re-writes after a failure
+  or a restart, so every write is an upsert that keeps the first copy: Mongo uses
+  `_id = <task_id>:<attempt>` with `$setOnInsert`; SQL uses `INSERT … ON CONFLICT DO NOTHING`
+  for tasks and benchmarks (the first final result wins, as in the live view), and overwrites
+  the run row with the newest snapshot.
+- **Outages don't stall runs.** Storage has its own cursor on the results stream
+  (`archive_cursor`). When a write fails, live progress carries on; the controller retries with
+  backoff (up to 30 s), re-reading the stream from that cursor, and keeps the run "active" (so a
+  restarted controller resumes it) until everything is stored.
+- **Task identity across runs.** Each task has a stable `name` (`name:` in the suite, default
+  `<plugin>-<position>`, repeats get `[1]`, `[2]`, …), and each run the commit under test
+  (`orx run --commit`, default `$GITHUB_SHA` / `$GIT_COMMIT` / `$CI_COMMIT_SHA` or
+  `git rev-parse HEAD`).
+- **Flaky tasks** are those that, in their suite's last `window` completed runs, both passed and
+  failed (or errored/timed out), or passed only on a retry. The query ranks recent runs per
+  suite with a `ROW_NUMBER()` window function. `flips` counts outcome changes between
+  consecutive runs; `mixed_commits` lists commits that saw both outcomes, which rules out a code
+  change as the cause.
+- **Benchmarks.** A result whose metrics include `p50_ms` / `p95_ms` (optionally per batch size:
+  `bs8.p95_ms`) becomes `benchmarks` rows; model and provider come from the result's `labels`
+  (`model`, `provider`) or the task params. This is what the Phase 8 ONNX plugin reports.
+
+Migrations live in `src/orchestrix/storage/migrations` (shipped in the package, so an installed
+controller can migrate). After changing a model: `uv run alembic revision --autogenerate -m
+"…"`; a unit test fails if the models and migrations ever disagree.
 
 ## Plugins
 
@@ -143,7 +210,9 @@ command that spawned children can't hang the runner.
 
 All settings come from environment variables prefixed with `ORX_` (or a `.env` file), e.g.
 `ORX_REDIS_URL`, `ORX_REDIS_PREFIX` (default `orx`), `ORX_WORKER_CONCURRENCY`,
-`ORX_KILL_GRACE_S`, the liveness and retry settings in the table above, `ORX_MONGO_URL`. See
+`ORX_KILL_GRACE_S`, the liveness and retry settings in the table above, and storage:
+`ORX_SQL_URL` (default `sqlite:///./orchestrix.db`; empty disables), `ORX_SQL_AUTO_MIGRATE`
+(default true), `ORX_MONGO_URL` (default off), `ORX_MONGO_DB` (default `orchestrix`). See
 `src/orchestrix/config.py`. Invalid combinations are rejected, e.g. a reclaim grace period that
 isn't longer than the heartbeat interval.
 
@@ -157,4 +226,7 @@ Distributed runs need Redis; integration tests and docker-compose need a Docker 
 ```bash
 brew install redis && brew services start redis     # redis://localhost:6379
 brew install colima docker docker-compose && colima start
+docker run -d --name orx-mongo -p 27017:27017 mongo:7            # optional: Mongo storage
+docker run -d --name orx-pg -p 5432:5432 -e POSTGRES_USER=orx -e POSTGRES_PASSWORD=orx \
+  postgres:16-alpine                                               # optional: SQL on Postgres
 ```

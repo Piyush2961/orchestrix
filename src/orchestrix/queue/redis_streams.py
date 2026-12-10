@@ -250,7 +250,7 @@ class RedisStreamsQueue(TaskQueue):
             await pipe.execute()
 
     async def read_results(
-        self, run_id: str, cursor: str = "0", *, block_ms: int = 1000
+        self, run_id: str, cursor: str = "0", *, block_ms: int | None = 1000
     ) -> tuple[list[TaskResult], str]:
         reply = await _r(self.redis.xread({self.results_stream(run_id): cursor}, block=block_ms))
         results: list[TaskResult] = []

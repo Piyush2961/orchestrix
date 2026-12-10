@@ -14,6 +14,11 @@ dependencies = [
     "fastapi>=0.166.0",
     "uvicorn>=0.56.0",
     "httpx>=0.29.0",
+    "sqlalchemy[asyncio]>=2.0",
+    "alembic>=1.20.1",
+    "aiosqlite>=0.22.1",
+    "asyncpg>=0.32.0",
+    "pymongo>=4.13",
 ]
 
 [project.scripts]
@@ -32,7 +37,7 @@ dev = [
     "mypy>=1.10",
     "types-pyyaml>=6.0",
     "pre-commit>=3.7",
-    "testcontainers[redis]>=4.7",
+    "testcontainers[mongodb,postgres,redis]>=4.7",
 ]
 
 [build-system]
@@ -55,6 +60,10 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg", "asyncpg.*"]  # no type stubs; only the test fixtures call it directly
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

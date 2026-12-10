@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 
 import pytest
 
@@ -14,9 +14,11 @@ from orchestrix.controller.run_tracker import (
     RunTracker,
     TrackedRun,
 )
+from orchestrix.controller.schemas import RunRecord, cursor_before
 from orchestrix.controller.store import InMemoryRunStore
 from orchestrix.models import Suite, TaskResult, TaskStatus
 from orchestrix.queue import InMemoryQueue
+from orchestrix.storage.base import ResultSink
 from orchestrix.worker.agent import WorkerAgent
 from tests.unit.test_worker_agent import FakeExecutor, make_suite
 
@@ -248,3 +250,120 @@ async def test_recent_lists_newest_first(tracker: RunTracker) -> None:
     b = await tracker.submit(Suite.model_validate({"name": "b", "tasks": [{"plugin": "x"}]}))
     assert [r.run_id for r in await tracker.recent()] == [b.run_id, a.run_id]
     assert len(await tracker.recent(limit=1)) == 1
+
+
+# --------------------------------------------------------------------------- long-term storage
+
+
+class RecordingSink(ResultSink):
+    """Remembers what was written; ``down`` makes every write fail (a database outage)."""
+
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.down = False
+        self.writes = 0
+        self.results: dict[tuple[str, int], TaskResult] = {}  # first write wins, like the real ones
+        self.states: list[str] = []
+
+    async def write(self, run: RunRecord, results: Sequence[TaskResult]) -> None:
+        if self.down:
+            raise ConnectionError("database is down")
+        self.writes += 1
+        self.states.append(run.status.state)
+        for r in results:
+            self.results.setdefault((r.task_id, r.attempt), r)
+
+    async def ping(self) -> bool:
+        return not self.down
+
+
+@pytest.fixture
+def sink() -> RecordingSink:
+    return RecordingSink()
+
+
+@pytest.fixture
+async def archiving(
+    queue: InMemoryQueue, store: InMemoryRunStore, sink: RecordingSink
+) -> AsyncIterator[RunTracker]:
+    t = RunTracker(
+        queue, store, sinks=[sink], block_ms=20, retry_s=0.01, archive_backoff_max_s=0.05
+    )
+    await t.start()
+    yield t
+    await t.stop()
+
+
+async def test_every_attempt_and_the_final_run_state_reach_storage(
+    archiving: RunTracker, queue: InMemoryQueue, sink: RecordingSink
+) -> None:
+    run = await archiving.submit(make_suite(2))
+    await eventually(lambda: sink.writes >= 1)
+    assert sink.states[0] == "running"  # the run is stored as soon as it starts
+
+    await queue.publish_result(result(run, 0, "error", final=False))
+    await queue.publish_result(result(run, 0, "passed", attempt=1))
+    await queue.publish_result(result(run, 1, "passed"))
+    await eventually(lambda: archiving.active_runs == 0)
+
+    spec0, spec1 = run.record.specs
+    assert set(sink.results) == {(spec0.task_id, 0), (spec0.task_id, 1), (spec1.task_id, 0)}
+    assert sink.states[-1] == "completed"
+    assert run.record.archived
+
+
+async def test_storage_outage_does_not_stall_progress_and_is_caught_up(
+    archiving: RunTracker, queue: InMemoryQueue, store: InMemoryRunStore, sink: RecordingSink
+) -> None:
+    sink.down = True
+    run = await archiving.submit(make_suite(2))
+    await queue.publish_result(result(run, 0))
+    await queue.publish_result(result(run, 1))
+    await eventually(lambda: run.settled)  # live progress carries on
+    assert run.status.state == "completed"
+    assert sink.results == {}
+    await asyncio.sleep(0.1)
+    assert archiving.active_runs == 1  # still following: its results aren't stored yet
+    assert [r.run_id for r in await store.active()] == [run.run_id]
+
+    sink.down = False
+    await eventually(lambda: archiving.active_runs == 0)
+    assert len(sink.results) == 2 and sink.states[-1] == "completed"
+    assert await store.active() == []
+
+
+async def test_restarted_tracker_finishes_storing_a_settled_run(
+    queue: InMemoryQueue, store: InMemoryRunStore, sink: RecordingSink
+) -> None:
+    sink.down = True
+    first = RunTracker(queue, store, sinks=[sink], block_ms=20, retry_s=0.01)
+    run = await first.submit(make_suite(1))
+    await queue.publish_result(result(run, 0))
+    await eventually(lambda: run.settled)
+    await first.stop()  # the controller stops before the database came back
+
+    sink.down = False
+    second = RunTracker(queue, store, sinks=[sink], block_ms=20, retry_s=0.01)
+    await second.start()
+    try:
+        await eventually(lambda: second.active_runs == 0)
+    finally:
+        await second.stop()
+    assert len(sink.results) == 1 and sink.states[-1] == "completed"
+
+
+async def test_cancelling_a_run_stores_the_new_state(
+    archiving: RunTracker, sink: RecordingSink
+) -> None:
+    run = await archiving.submit(make_suite(2))
+    await archiving.cancel(run.run_id)
+    await eventually(lambda: "cancelled" in sink.states)
+
+
+def test_cursor_order_handles_stream_ids_and_offsets() -> None:
+    assert cursor_before("0", "1700000000000-0")
+    assert cursor_before("1700000000000-1", "1700000000001-0")
+    assert cursor_before("1700000000000-1", "1700000000000-2")
+    assert not cursor_before("1700000000000-2", "1700000000000-2")
+    assert cursor_before("9", "10")  # numeric, not lexicographic

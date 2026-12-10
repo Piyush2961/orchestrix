@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,10 +19,13 @@ class Settings(BaseSettings):
     block_ms: int = Field(default=5000, gt=0)  # XREADGROUP BLOCK
     results_ttl_s: int = Field(default=7 * 24 * 3600, gt=0)
 
-    # Storage
-    mongo_url: str = "mongodb://localhost:27017"
+    # Storage (the controller writes runs here). Empty disables a store.
+    # SQL: run/task summaries + history. sqlite:///file.db locally, postgresql://... for real.
+    sql_url: str | None = "sqlite:///./orchestrix.db"
+    sql_auto_migrate: bool = True  # controller applies Alembic migrations at start-up
+    # Mongo: every attempt's raw result and output, e.g. mongodb://localhost:27017
+    mongo_url: str | None = None
     mongo_db: str = "orchestrix"
-    sql_url: str = "sqlite:///./orchestrix.db"
 
     # Controller
     controller_url: str = "http://localhost:8000"
@@ -53,6 +56,11 @@ class Settings(BaseSettings):
 
     # Reporting
     reports_dir: str = "reports"
+
+    @field_validator("sql_url", "mongo_url", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
     def _check_liveness(self) -> Self:

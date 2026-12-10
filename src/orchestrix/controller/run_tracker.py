@@ -10,6 +10,12 @@ final result; an attempt counts once), so after a restart the tracker resumes fr
 saved cursor, and re-reading a few results it had already seen changes nothing. Likewise a
 run that crashed half-enqueued is simply enqueued again: duplicate messages are harmless
 under at-least-once delivery.
+
+The same follower writes the run and its results to long-term storage (the sinks: SQL,
+Mongo). That has its own cursor, ``archive_cursor``, so a database outage never holds up live
+progress: writes that fail are retried with backoff by re-reading the stream from the archive
+cursor, and a run stays "active" (resumed after a restart) until its results are stored. Sinks
+are idempotent, so writing a result twice is harmless.
 """
 
 from __future__ import annotations
@@ -18,14 +24,16 @@ import asyncio
 import contextlib
 import logging
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 
 from orchestrix.controller.planner import PlannedTask, plan_suite
-from orchestrix.controller.schemas import RunRecord, TaskView
+from orchestrix.controller.schemas import RunRecord, TaskView, cursor_before
 from orchestrix.controller.store import RunStore
 from orchestrix.models import RunState, RunStatus, Suite, TaskResult
 from orchestrix.queue.base import TaskQueue
+from orchestrix.storage.base import ResultSink
 
 log = logging.getLogger(__name__)
 
@@ -57,18 +65,25 @@ class TrackedRun:
         self._tasks = {t.task_id: t for t in record.tasks}
 
     @classmethod
-    def create(cls, run_id: str, suite: Suite, plan: list[PlannedTask]) -> TrackedRun:
+    def create(
+        cls, run_id: str, suite: Suite, plan: list[PlannedTask], *, commit: str | None = None
+    ) -> TrackedRun:
         record = RunRecord(
             suite_name=suite.name,
             sharding=suite.sharding,
             status=RunStatus(run_id=run_id, total=len(plan)),
             tasks=[
                 TaskView(
-                    task_id=p.spec.task_id, plugin=p.spec.plugin, tags=p.spec.tags, stream_tag=p.tag
+                    task_id=p.spec.task_id,
+                    plugin=p.spec.plugin,
+                    name=p.spec.name,
+                    tags=p.spec.tags,
+                    stream_tag=p.tag,
                 )
                 for p in plan
             ],
             specs=[p.spec for p in plan],
+            commit=commit,
         )
         return cls(record)
 
@@ -83,13 +98,14 @@ class TrackedRun:
     @property
     def settled(self) -> bool:
         """Every task has its final result."""
-        return self.status.done >= self.status.total
+        return self.record.settled
 
     def transition(self, target: RunState) -> None:
         current = self.status.state
         if target not in TRANSITIONS[current]:
             raise InvalidTransitionError(self.run_id, current, target)
         self.status.state = target
+        self.record.archive_dirty = True
         if target in ("completed", "failed", "cancelled"):
             self.status.finished_at = datetime.now(UTC)
 
@@ -114,6 +130,7 @@ class TrackedRun:
         task.duration_ms = result.duration_ms
         task.error = result.error
         task.metrics = dict(result.metrics)
+        task.labels = dict(result.labels)
         task.stdout_tail = result.stdout_tail
         self.status.record(result)
         if self.settled and self.status.state == "running":
@@ -123,12 +140,21 @@ class TrackedRun:
 
 class RunTracker:
     def __init__(
-        self, queue: TaskQueue, store: RunStore, *, block_ms: int = 1000, retry_s: float = 1.0
+        self,
+        queue: TaskQueue,
+        store: RunStore,
+        *,
+        sinks: Sequence[ResultSink] = (),
+        block_ms: int = 1000,
+        retry_s: float = 1.0,
+        archive_backoff_max_s: float = 30.0,
     ) -> None:
         self.queue = queue
         self.store = store
+        self.sinks = list(sinks)
         self.block_ms = block_ms
         self.retry_s = retry_s
+        self.archive_backoff_max_s = archive_backoff_max_s
         self._runs: dict[str, TrackedRun] = {}  # runs being followed
         self._followers: dict[str, asyncio.Task[None]] = {}
 
@@ -151,10 +177,10 @@ class RunTracker:
         self._followers.clear()
         self._runs.clear()
 
-    async def submit(self, suite: Suite) -> TrackedRun:
+    async def submit(self, suite: Suite, *, commit: str | None = None) -> TrackedRun:
         run_id = uuid.uuid4().hex
         plan = plan_suite(suite, run_id)
-        run = TrackedRun.create(run_id, suite, plan)
+        run = TrackedRun.create(run_id, suite, plan, commit=commit)
         await self.store.save(run.record)  # pending: visible before any task can finish
         for planned in plan:
             await self.queue.enqueue(planned.spec, tag=planned.tag)
@@ -186,6 +212,8 @@ class RunTracker:
             run = TrackedRun(record)
         run.transition("cancelled")
         await self.queue.cancel_run(run_id)
+        if run_id not in self._runs:  # no follower to write the new state to storage
+            await self._archive(run)
         await self.store.save(run.record)
         return run.record
 
@@ -197,13 +225,37 @@ class RunTracker:
         self._followers[run.run_id] = task
 
     async def _follow_loop(self, run: TrackedRun) -> None:
+        loop = asyncio.get_running_loop()
+        rec = run.record
+        failures = 0  # consecutive failed storage writes
+        retry_archive_at = 0.0
+
+        async def archive(fresh: list[TaskResult] | None = None) -> None:
+            nonlocal failures, retry_archive_at
+            if await self._archive(run, fresh):
+                failures = 0
+            else:
+                failures += 1
+                delay = min(self.archive_backoff_max_s, self.retry_s * 2 ** min(failures - 1, 10))
+                retry_archive_at = loop.time() + delay
+
         try:
             if run.status.state == "pending":
                 await self._enqueue_again(run)
-            while not run.settled:
+            while True:
+                if not rec.archived and loop.time() >= retry_archive_at:
+                    await archive()  # catch up from archive_cursor, and/or write the run's row
+                    await self.store.save(rec)
+                if run.settled:
+                    if rec.archived:
+                        break
+                    await asyncio.sleep(max(0.0, retry_archive_at - loop.time()))
+                    continue
+
+                start = rec.cursor
                 try:
                     results, cursor = await self.queue.read_results(
-                        run.run_id, run.record.cursor, block_ms=self.block_ms
+                        run.run_id, start, block_ms=self.block_ms
                     )
                 except asyncio.CancelledError:
                     raise
@@ -212,15 +264,47 @@ class RunTracker:
                     await asyncio.sleep(self.retry_s)
                     continue
                 changed = [run.apply(r) for r in results]
-                if cursor != run.record.cursor or any(c is not Applied.IGNORED for c in changed):
-                    run.record.cursor = cursor
-                    await self.store.save(run.record)
+                if cursor == start and all(c is Applied.IGNORED for c in changed):
+                    continue
+                rec.cursor = cursor
+                if failures == 0 and not cursor_before(rec.archive_cursor, start):
+                    await archive(results)  # storage is in step: write just this batch
+                await self.store.save(rec)
             log.info("run %s %s: %s", run.run_id, run.status.state, _counts(run.status))
         finally:
             self._followers.pop(run.run_id, None)
             self._runs.pop(run.run_id, None)
             with contextlib.suppress(Exception):
-                await asyncio.shield(self.store.save(run.record))
+                await asyncio.shield(self.store.save(rec))
+
+    async def _archive(self, run: TrackedRun, fresh: list[TaskResult] | None = None) -> bool:
+        """Write the run, and its results up to ``cursor``, to every sink. False on failure.
+
+        ``fresh`` is the batch just read from where the archive had got to; without it the
+        results since ``archive_cursor`` are read back from the stream.
+        """
+        rec = run.record
+        upto = rec.cursor
+        if self.sinks:
+            try:
+                if fresh is None:
+                    fresh, read_to = await self.queue.read_results(
+                        run.run_id, rec.archive_cursor, block_ms=None
+                    )
+                    if fresh:  # (none: the stream expired, so there's nothing left to write)
+                        upto = read_to
+                for sink in self.sinks:
+                    await sink.write(rec, fresh)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("storing run %s failed (will retry): %s", run.run_id, exc)
+                log.debug("storage failure", exc_info=True)
+                return False
+        if cursor_before(rec.archive_cursor, upto):
+            rec.archive_cursor = upto
+        rec.archive_dirty = False
+        return True
 
     async def _enqueue_again(self, run: TrackedRun) -> None:
         log.warning("run %s was interrupted while enqueueing; enqueueing again", run.run_id)

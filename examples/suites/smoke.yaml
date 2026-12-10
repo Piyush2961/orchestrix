@@ -1,0 +1,11 @@
+name: smoke
+sharding: by_task
+defaults: { timeout_s: 60, max_retries: 1 }
+tasks:
+  - plugin: shell
+    params: { command: "python -c \"print('hello from orchestrix')\"" }
+  - plugin: shell
+    repeat: 5
+    params: { command: "python -c \"import time; time.sleep(0.2)\"" }
+  - plugin: pytest
+    params: { path: tests/unit, markers: "not slow" }

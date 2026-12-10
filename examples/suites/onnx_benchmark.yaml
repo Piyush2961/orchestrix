@@ -1,0 +1,15 @@
+name: onnx-benchmark-nightly
+sharding: by_tag
+defaults: { timeout_s: 600, max_retries: 1 }
+tasks:
+  - plugin: onnx_benchmark
+    tags: [windows]
+    params:
+      model_path: examples/models/squeezenet.onnx
+      providers: [DmlExecutionProvider, CPUExecutionProvider]
+      warmup: 10
+      iterations: 200
+      batch_sizes: [1, 4, 8]
+      max_p95_ms: 50
+  - plugin: http_check
+    params: { url: http://controller:8000/health, expect_status: 200 }

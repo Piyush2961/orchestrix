@@ -15,6 +15,11 @@ dependencies = [
 [project.scripts]
 orx = "orchestrix.cli:app"
 
+# Built-in plugins register exactly like third-party ones would.
+[project.entry-points."orchestrix.plugins"]
+shell = "orchestrix.plugins.shell:ShellPlugin"
+pytest = "orchestrix.plugins.pytest_plugin:PytestPlugin"
+
 [dependency-groups]
 dev = [
     "pytest>=8.2",

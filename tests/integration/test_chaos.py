@@ -63,7 +63,7 @@ def wait_until(predicate: Callable[[], bool], limit_s: float, what: str) -> None
 
 
 def lines(path: Path) -> list[str]:
-    return path.read_text().split() if path.exists() else []
+    return path.read_text(encoding="utf-8").split() if path.exists() else []
 
 
 def test_killed_worker_task_finishes_on_the_other_worker(

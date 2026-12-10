@@ -12,17 +12,6 @@ x-orx-env: &orx-env
   ORX_REDIS_URL: redis://redis:6379/0
   ORX_CONTROLLER_URL: http://controller:8000
 
-x-worker: &worker
-  build: { context: ., target: worker }
-  image: orchestrix-worker:local
-  environment:
-    <<: *orx-env
-    ORX_WORKER_CONCURRENCY: "2"
-  depends_on:
-    redis: { condition: service_healthy }
-  stop_grace_period: 40s  # workers drain in-flight tasks on SIGTERM (ORX_SHUTDOWN_TIMEOUT_S=30)
-  restart: unless-stopped
-
 services:
   redis:
     image: redis:7-alpine
@@ -71,13 +60,20 @@ services:
       postgres: { condition: service_healthy }
     restart: unless-stopped
 
-  worker-1:
-    <<: *worker
-    command: ["orx", "worker", "--id", "worker-1", "--auto-tags"]
-
-  worker-2:
-    <<: *worker
-    command: ["orx", "worker", "--id", "worker-2", "--auto-tags"]
+  # Two identical workers (`docker compose up --scale worker=N` for more). Each is named
+  # <container hostname>-<pid> in `orx workers`.
+  worker:
+    build: { context: ., target: worker }
+    image: orchestrix-worker:local
+    command: ["orx", "worker", "--auto-tags"]
+    deploy: { replicas: 2 }
+    environment:
+      <<: *orx-env
+      ORX_WORKER_CONCURRENCY: "2"
+    depends_on:
+      redis: { condition: service_healthy }
+    stop_grace_period: 40s  # workers drain in-flight tasks on SIGTERM (ORX_SHUTDOWN_TIMEOUT_S=30)
+    restart: unless-stopped
 
   # A client container, for machines without Python: `docker compose run --rm cli run ...`
   cli:

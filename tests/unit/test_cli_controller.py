@@ -241,15 +241,17 @@ def test_run_writes_reports(
         agent.stop()
     assert result.exit_code == 0, result.output
     assert f"junit report: {junit}" in result.output
-    assert 'tests="3" failures="0" errors="0"' in junit.read_text()
-    assert "cli-demo" in page.read_text() and "abc123" in page.read_text()
-    assert summary.read_text().startswith("### ✅ Orchestrix: cli-demo")
+    assert 'tests="3" failures="0" errors="0"' in junit.read_text(encoding="utf-8")
+    html = page.read_text(encoding="utf-8")
+    assert "cli-demo" in html and "abc123" in html
+    assert summary.read_text(encoding="utf-8").startswith("### ✅ Orchestrix: cli-demo")
 
     run_id = http.get("/runs").json()[0]["run_id"]
     again = tmp_path / "again.xml"
     report = runner.invoke(cli.app, ["report", run_id, "--junit", str(again)])
     assert report.exit_code == 0, report.output
-    assert again.read_text() == junit.read_text()  # same run, same report
+    # same run, same report
+    assert again.read_text(encoding="utf-8") == junit.read_text(encoding="utf-8")
 
 
 def test_detached_run_cannot_write_reports(http: TestClient, suite_file: Path) -> None:

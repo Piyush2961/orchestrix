@@ -214,14 +214,15 @@ def wait_healthy(url: str, proc: subprocess.Popen[bytes], log: Path, limit_s: fl
     deadline = time.monotonic() + limit_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise AssertionError(f"controller exited early:\n{log.read_text()}")
+            raise AssertionError("controller exited early:\n" + log.read_text(encoding="utf-8"))
         try:
             if httpx.get(f"{url}/health", timeout=1).status_code == 200:
                 return
         except httpx.TransportError:
             pass
         time.sleep(0.1)
-    raise AssertionError(f"controller not healthy after {limit_s}s:\n{log.read_text()}")
+    text = log.read_text(encoding="utf-8")
+    raise AssertionError(f"controller not healthy after {limit_s}s:\n{text}")
 
 
 @pytest.fixture

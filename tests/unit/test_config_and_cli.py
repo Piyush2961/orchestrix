@@ -75,7 +75,7 @@ def test_local_run_writes_junit_and_html(tmp_path: Path) -> None:
         app, ["run", str(suite), "--local", "--junit", str(junit), "--html", str(page)]
     )
     assert result.exit_code == 1, result.output  # one task failed
-    xml = junit.read_text()
+    xml = junit.read_text(encoding="utf-8")
     assert 'name="local-reports"' in xml and 'tests="2" failures="1"' in xml
     assert '<testcase classname="local-reports.shell" name="bad"' in xml
-    assert "bad" in page.read_text()
+    assert "bad" in page.read_text(encoding="utf-8")

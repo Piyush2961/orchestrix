@@ -19,13 +19,17 @@ def load(name: str) -> Any:
 
 def test_compose_runs_the_whole_system() -> None:
     services = load("docker-compose.yml")["services"]
-    assert {"redis", "mongo", "postgres", "controller", "worker-1", "worker-2"} <= set(services)
+    assert {"redis", "mongo", "postgres", "controller", "worker"} <= set(services)
     controller = services["controller"]
     assert controller["environment"]["ORX_SQL_URL"].startswith("postgresql://")
     assert controller["environment"]["ORX_MONGO_URL"].startswith("mongodb://")
-    for name in ("worker-1", "worker-2"):
-        assert services[name]["build"]["target"] == "worker"
-        assert "--auto-tags" in services[name]["command"]
+    worker = services["worker"]
+    assert worker["build"]["target"] == "worker"
+    assert worker["deploy"]["replicas"] == 2
+    assert "--auto-tags" in worker["command"]
+    # Only one service builds each image (parallel builds of one tag race on classic builders).
+    tags = [s["image"] for s in services.values() if "build" in s]
+    assert len(tags) == len(set(tags))
 
 
 def test_dockerfile_targets_and_non_root() -> None:

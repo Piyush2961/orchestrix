@@ -1,5 +1,5 @@
 # Kill a worker mid-run and watch its task get reclaimed by another (see README, Phase 4).
-#   orx worker --id w1 & orx worker --id w2 &
+#   orx controller &  orx worker --id w1 & orx worker --id w2 &
 #   orx run examples/suites/chaos_demo.yaml      # then: kill -9 <pid of w1>
 name: chaos-demo
 defaults:

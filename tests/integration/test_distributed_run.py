@@ -16,7 +16,8 @@ from typer.testing import CliRunner
 
 from orchestrix.cli import app
 
-pytestmark = [pytest.mark.integration, pytest.mark.slow]
+# `orx run` and `orx workers` talk to a controller.
+pytestmark = [pytest.mark.integration, pytest.mark.slow, pytest.mark.usefixtures("controller")]
 
 HANG = (
     "import subprocess, sys; "

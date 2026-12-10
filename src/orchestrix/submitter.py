@@ -1,7 +1,7 @@
-"""Enqueue a suite and wait for its results, straight through the queue.
+"""Enqueue a suite and wait for its results straight through the queue, without a controller.
 
-This is the controller-less path behind ``orx run`` until the FastAPI controller (Phase 5)
-takes over planning and run tracking.
+``orx run`` goes through the controller (:mod:`orchestrix.controller`); this embedded path is
+for scripts and tests that want a run's results in-process.
 """
 
 from __future__ import annotations
@@ -10,18 +10,20 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+from orchestrix.controller.planner import plan_suite
 from orchestrix.local_runner import RunReport
 from orchestrix.models import RunStatus, Suite, TaskResult, TaskSpec
-from orchestrix.queue.base import TaskQueue, routing_tag
+from orchestrix.queue.base import TaskQueue
 
 ResultCallback = Callable[[TaskSpec, TaskResult], None]
 
 
 async def enqueue_suite(queue: TaskQueue, suite: Suite, run_id: str | None = None) -> RunReport:
     run_id = run_id or uuid.uuid4().hex
-    specs = suite.to_task_specs(run_id)
-    for spec in specs:
-        await queue.enqueue(spec, tag=routing_tag(spec, suite.sharding))
+    plan = plan_suite(suite, run_id)
+    for planned in plan:
+        await queue.enqueue(planned.spec, tag=planned.tag)
+    specs = [planned.spec for planned in plan]
     return RunReport(
         suite=suite,
         status=RunStatus(run_id=run_id, state="running", total=len(specs)),

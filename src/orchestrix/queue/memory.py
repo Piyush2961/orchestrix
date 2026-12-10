@@ -36,6 +36,7 @@ class InMemoryQueue(TaskQueue):
         self.dead: list[tuple[Delivery, str]] = []
         self.heartbeats: dict[str, float] = {}  # worker_id -> expiry
         self.results: dict[str, list[TaskResult]] = defaultdict(list)
+        self.cancelled: set[str] = set()
         self._ids = itertools.count(1)
         self._changed = asyncio.Condition()
 
@@ -143,6 +144,12 @@ class InMemoryQueue(TaskQueue):
         if not new:
             await asyncio.sleep(min(block_ms, 50) / 1000)
         return new, str(start + len(new))
+
+    async def cancel_run(self, run_id: str) -> None:
+        self.cancelled.add(run_id)
+
+    async def is_cancelled(self, run_id: str) -> bool:
+        return run_id in self.cancelled
 
     async def pending_count(self, tags: Sequence[str] = ()) -> int:
         return len(self.pending)

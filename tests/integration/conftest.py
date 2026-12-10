@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 from redis.asyncio import Redis
 
@@ -97,14 +100,77 @@ def stop_process(p: subprocess.Popen[bytes], timeout: float = 15) -> int:
         return p.wait()
 
 
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 @pytest.fixture
-def worker_env(redis_url: str, prefix: str) -> dict[str, str]:
+def controller_url() -> str:
+    return f"http://127.0.0.1:{free_port()}"
+
+
+@pytest.fixture
+def worker_env(redis_url: str, prefix: str, controller_url: str) -> dict[str, str]:
+    """Environment for every orx subprocess (workers, controller, CLI) of one test."""
     return {
         **os.environ,
         "ORX_REDIS_URL": redis_url,
         "ORX_REDIS_PREFIX": prefix,
+        "ORX_CONTROLLER_URL": controller_url,
+        "COLUMNS": "200",
         **FAST_WORKER_ENV,
     }
+
+
+def wait_healthy(url: str, proc: subprocess.Popen[bytes], log: Path, limit_s: float = 20) -> None:
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(f"controller exited early:\n{log.read_text()}")
+        try:
+            if httpx.get(f"{url}/health", timeout=1).status_code == 200:
+                return
+        except httpx.TransportError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f"controller not healthy after {limit_s}s:\n{log.read_text()}")
+
+
+@pytest.fixture
+def spawn_controller(
+    worker_env: dict[str, str], controller_url: str, tmp_path: Path
+) -> Iterator[Callable[[], subprocess.Popen[bytes]]]:
+    """Start ``orx controller`` on ``controller_url`` and wait until it answers /health.
+
+    Output goes to ``tmp_path/controller-<n>.log`` (a pipe nobody reads could fill and block
+    it). Every controller started is stopped at teardown.
+    """
+    procs: list[subprocess.Popen[bytes]] = []
+
+    def spawn() -> subprocess.Popen[bytes]:
+        log = tmp_path / f"controller-{len(procs)}.log"
+        with log.open("wb") as out:
+            p = subprocess.Popen(
+                [sys.executable, "-m", "orchestrix", "controller"],
+                cwd=ROOT,
+                env=worker_env,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+            )
+        procs.append(p)
+        wait_healthy(controller_url, p, log)
+        return p
+
+    yield spawn
+    for p in procs:
+        stop_process(p)
+
+
+@pytest.fixture
+def controller(spawn_controller: Callable[[], subprocess.Popen[bytes]]) -> subprocess.Popen[bytes]:
+    return spawn_controller()
 
 
 @pytest.fixture

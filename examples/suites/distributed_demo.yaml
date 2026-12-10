@@ -1,8 +1,9 @@
 # Phase 3 demo: 20 tasks split across workers; one task hangs and is killed at its timeout.
 #
-#   terminal 1: uv run orx worker --id w1
-#   terminal 2: uv run orx worker --id w2
-#   terminal 3: uv run orx run examples/suites/distributed_demo.yaml
+#   terminal 1: uv run orx controller
+#   terminal 2: uv run orx worker --id w1
+#   terminal 3: uv run orx worker --id w2
+#   terminal 4: uv run orx run examples/suites/distributed_demo.yaml
 #
 # Expect 19 passed (split between w1 and w2) and 1 timeout after ~3 s. Exit code 1 because
 # of the timeout -- that is the point of the demo.

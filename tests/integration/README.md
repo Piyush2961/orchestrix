@@ -19,3 +19,11 @@ What they cover:
 - `test_chaos.py`: SIGKILL a worker mid-task, and the other worker reclaims and finishes it; a
   timed-out task is retried with backoff and passes; `orx workers` tracks heartbeats.
   Workers here use short liveness timings (`FAST_WORKER_ENV` in `conftest.py`).
+- `test_controller.py`: a real `orx controller` process plus workers: `orx run -d` returns a run
+  id and `orx status` shows live progress; `orx run` follows and exits `1` on a failure; a
+  controller killed mid-run resumes the run on restart; `orx cancel` skips queued tasks; an
+  unreachable controller exits `2`.
+- `test_run_store.py`: `RedisRunStore` save/get/recent/active and expiry pruning.
+
+The distributed and chaos tests also start a controller (`controller` fixture), on a free port
+with logs in `tmp_path/controller-N.log`.

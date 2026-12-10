@@ -18,7 +18,8 @@ import yaml
 
 from tests.integration.conftest import ROOT, stop_process
 
-pytestmark = [pytest.mark.integration, pytest.mark.slow]
+# `orx run` and `orx workers` talk to a controller.
+pytestmark = [pytest.mark.integration, pytest.mark.slow, pytest.mark.usefixtures("controller")]
 
 Spawn = Callable[[str], subprocess.Popen[bytes]]
 

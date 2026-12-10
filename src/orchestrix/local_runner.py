@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from orchestrix.controller.schemas import RunView, TaskView
 from orchestrix.models import RunStatus, Suite, TaskResult, TaskSpec
 from orchestrix.plugins.registry import PluginRegistry
 from orchestrix.worker.retry import RetryPolicy
@@ -34,6 +35,27 @@ class RunReport:
     @property
     def ok(self) -> bool:
         return self.status.failed == 0 and self.status.errored == 0
+
+    def to_view(self) -> RunView:
+        """The same shape the controller reports, so one printer serves both paths."""
+        tasks: list[TaskView] = []
+        for spec in self.specs:
+            view = TaskView(task_id=spec.task_id, plugin=spec.plugin, tags=spec.tags)
+            if (r := self.results.get(spec.task_id)) is not None:
+                view.state = view.last_status = r.status
+                view.attempts = self.attempts.get(spec.task_id, r.attempt + 1)
+                view.worker_id = r.worker_id
+                view.duration_ms = r.duration_ms
+                view.error = r.error
+                view.metrics = dict(r.metrics)
+                view.stdout_tail = r.stdout_tail
+            tasks.append(view)
+        return RunView(
+            suite_name=self.suite.name,
+            sharding=self.suite.sharding,
+            status=self.status,
+            tasks=tasks,
+        )
 
 
 class LocalRunner:

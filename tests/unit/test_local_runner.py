@@ -145,12 +145,6 @@ class TestCliRun:
         assert result.exit_code == 1
         assert "task #1" in result.output
 
-    def test_distributed_run_without_redis_exits_2(self, tmp_path: Path) -> None:
-        p = _write_suite(tmp_path, [{"plugin": "shell", "params": {"command": "true"}}])
-        result = runner.invoke(app, ["run", str(p)], env={"ORX_REDIS_URL": "redis://127.0.0.1:1/0"})
-        assert result.exit_code == 2
-        assert "Cannot reach Redis" in result.output
-
     def test_plugins_command(self) -> None:
         result = runner.invoke(app, ["plugins"])
         assert result.exit_code == 0

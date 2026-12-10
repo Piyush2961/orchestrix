@@ -8,6 +8,7 @@ Keys (``prefix`` defaults to ``orx``)::
     orx:delayed            sorted set of retries waiting for their backoff, scored by due time
     orx:hb:<worker_id>     heartbeat, refreshed every few seconds with a TTL
     orx:dead               messages that were unparseable or kept killing workers
+    orx:cancelled:<run_id> set while a run is cancelled (expires with its results)
 
 Each task stream has one consumer group, so a message goes to exactly one worker. A delivered
 message sits in the group's Pending Entries List (PEL) until XACK. The PEL's idle time doubles
@@ -120,6 +121,9 @@ class RedisStreamsQueue(TaskQueue):
 
     def heartbeat_key(self, worker_id: str) -> str:
         return f"{self.prefix}:hb:{worker_id}"
+
+    def cancelled_key(self, run_id: str) -> str:
+        return f"{self.prefix}:cancelled:{run_id}"
 
     def _streams(self, tags: Sequence[str]) -> list[str]:
         return [self.task_stream(), *(self.task_stream(t) for t in tags)]
@@ -255,6 +259,12 @@ class RedisStreamsQueue(TaskQueue):
                 cursor = message_id
                 results.append(TaskResult.model_validate_json(fields["result"]))
         return results, cursor
+
+    async def cancel_run(self, run_id: str) -> None:
+        await _r(self.redis.set(self.cancelled_key(run_id), "1", ex=self.results_ttl_s))
+
+    async def is_cancelled(self, run_id: str) -> bool:
+        return bool(await _r(self.redis.exists(self.cancelled_key(run_id))))
 
     async def pending_count(self, tags: Sequence[str] = ()) -> int:
         total = 0

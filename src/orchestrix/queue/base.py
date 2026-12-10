@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from orchestrix.models import ShardingStrategy, TaskResult, TaskSpec
+from orchestrix.models import TaskResult, TaskSpec
 
 
 @dataclass(frozen=True)
@@ -26,17 +26,6 @@ class Delivery:
     message_id: str
     spec: TaskSpec
     deliveries: int = 1  # how many times this message has been handed out (>1 after reclaims)
-
-
-def routing_tag(spec: TaskSpec, sharding: ShardingStrategy) -> str | None:
-    """Which tagged stream a task goes to: its first tag under ``by_tag`` sharding, else none.
-
-    Untagged streams are read by every worker; ``orx:tasks:<tag>`` only by workers started
-    with that tag (e.g. ``windows`` or ``gpu``).
-    """
-    if sharding is ShardingStrategy.BY_TAG and spec.tags:
-        return spec.tags[0]
-    return None
 
 
 class TaskQueue(ABC):
@@ -104,6 +93,14 @@ class TaskQueue(ABC):
         self, run_id: str, cursor: str = "0", *, block_ms: int = 1000
     ) -> tuple[list[TaskResult], str]:
         """Results of ``run_id`` published after ``cursor``. Returns them and the new cursor."""
+
+    @abstractmethod
+    async def cancel_run(self, run_id: str) -> None:
+        """Flag ``run_id`` cancelled: workers skip its tasks instead of running them."""
+
+    @abstractmethod
+    async def is_cancelled(self, run_id: str) -> bool:
+        """Whether ``cancel_run`` was called for ``run_id``."""
 
     @abstractmethod
     async def pending_count(self, tags: Sequence[str] = ()) -> int:

@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 
 import pytest
 
-from orchestrix.models import ShardingStrategy, Suite, TaskResult, TaskSpec
-from orchestrix.queue import InMemoryQueue, routing_tag
+from orchestrix.models import Suite, TaskResult, TaskSpec
+from orchestrix.queue import InMemoryQueue
 from orchestrix.submitter import enqueue_suite, wait_for_results
 from orchestrix.worker.agent import WorkerAgent
 from orchestrix.worker.retry import RetryPolicy
@@ -139,11 +139,18 @@ async def test_tagged_tasks_only_reach_tagged_workers() -> None:
     assert {r.worker_id for r in queue.results[report.status.run_id]} == {"gpu"}
 
 
-def test_routing_tag() -> None:
-    s = TaskSpec(run_id="r", plugin="shell", tags=["windows", "gpu"])
-    assert routing_tag(s, ShardingStrategy.BY_TAG) == "windows"
-    assert routing_tag(s, ShardingStrategy.BY_TASK) is None
-    assert routing_tag(s.model_copy(update={"tags": []}), ShardingStrategy.BY_TAG) is None
+async def test_tasks_of_cancelled_runs_are_skipped_not_run() -> None:
+    queue = InMemoryQueue()
+    executor = FakeExecutor()
+    report = await enqueue_suite(queue, make_suite(3))
+    await queue.cancel_run(report.status.run_id)
+    agent = WorkerAgent(queue, executor, worker_id="w", block_ms=50)
+    await run_until(agent, lambda: agent.processed == 3)
+    results = queue.results[report.status.run_id]
+    assert [r.status for r in results] == ["skipped"] * 3
+    assert all(r.final and r.error == "run cancelled" for r in results)
+    assert executor.max_running == 0
+    assert queue.pending == {}
 
 
 async def test_wait_for_results_ignores_duplicates_and_strangers() -> None:

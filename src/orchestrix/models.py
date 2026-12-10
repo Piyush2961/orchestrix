@@ -185,12 +185,12 @@ class Suite(BaseModel):
             raise ValueError(f"{path}: suite file must be a YAML mapping")
         return cls.model_validate(data)
 
-    def to_task_specs(self, run_id: str) -> list[TaskSpec]:
-        """Expand suite tasks into concrete TaskSpecs, applying defaults."""
-        specs: list[TaskSpec] = []
+    def to_task_groups(self, run_id: str) -> list[list[TaskSpec]]:
+        """Expand each suite task into its ``repeat`` concrete TaskSpecs, applying defaults."""
+        groups: list[list[TaskSpec]] = []
         for task in self.tasks:
-            for _ in range(task.repeat):
-                specs.append(
+            groups.append(
+                [
                     TaskSpec(
                         run_id=run_id,
                         plugin=task.plugin,
@@ -203,5 +203,11 @@ class Suite(BaseModel):
                         ),
                         tags=list(task.tags if task.tags is not None else self.defaults.tags),
                     )
-                )
-        return specs
+                    for _ in range(task.repeat)
+                ]
+            )
+        return groups
+
+    def to_task_specs(self, run_id: str) -> list[TaskSpec]:
+        """Expand suite tasks into concrete TaskSpecs, in suite order."""
+        return [spec for group in self.to_task_groups(run_id) for spec in group]

@@ -168,10 +168,16 @@ class WorkerAgent:
             if delivery.deliveries > self.max_deliveries:
                 await self._give_up(delivery)
                 return
-            if self.on_start:
-                self.on_start(spec)
-            result = await self.executor.execute(spec, worker_id=self.worker_id)
-            retry = self.retry.should_retry(spec, result)
+            if await self.queue.is_cancelled(spec.run_id):
+                result = TaskResult.for_spec(
+                    spec, status="skipped", worker_id=self.worker_id, error="run cancelled"
+                )
+                retry = False
+            else:
+                if self.on_start:
+                    self.on_start(spec)
+                result = await self.executor.execute(spec, worker_id=self.worker_id)
+                retry = self.retry.should_retry(spec, result)
             if retry:
                 result = result.model_copy(update={"final": False})
             await self.queue.publish_result(result)

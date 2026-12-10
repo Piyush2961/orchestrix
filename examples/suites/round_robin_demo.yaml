@@ -1,0 +1,30 @@
+# Phase 5 demo: round_robin interleaves suite entries (lint-1, unit-1, e2e-1, lint-2, ...), so
+# every entry starts early instead of waiting for the ones above it.
+#
+#   uv run orx controller & uv run orx worker --id w1 & uv run orx worker --id w2 &
+#   uv run orx run -d examples/suites/round_robin_demo.yaml   # prints the run id
+#   uv run orx status <run_id> --watch
+name: round_robin_demo
+sharding: round_robin
+defaults:
+  timeout_s: 30
+  max_retries: 1
+
+tasks:
+  - plugin: shell
+    tags: [lint]
+    params:
+      command: ["python", "-c", "import time; time.sleep(0.3); print('lint ok')"]
+    repeat: 4
+
+  - plugin: shell
+    tags: [unit]
+    params:
+      command: ["python", "-c", "import time; time.sleep(0.6); print('unit ok')"]
+    repeat: 6
+
+  - plugin: shell
+    tags: [e2e]
+    params:
+      command: ["python", "-c", "import time; time.sleep(1.0); print('e2e ok')"]
+    repeat: 3

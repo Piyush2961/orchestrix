@@ -67,31 +67,31 @@ uv run pytest && uv run mypy && uv run ruff check .       # 280+ tests; Redis/Mo
 
 ```mermaid
 flowchart LR
-    subgraph clients[Clients]
+    subgraph clients["Clients"]
         CLI["orx CLI<br/>(laptop, Jenkins, GitHub Actions)"]
     end
 
-    subgraph control[Controller · FastAPI]
+    subgraph control["Controller · FastAPI"]
         API[REST API] --> Planner["Planner<br/>(by_task · round_robin · by_tag)"]
         API --> Tracker["RunTracker<br/>state machine"]
         Tracker --> Bus(("EventBus"))
         Bus --> Reporters["Reporters<br/>JUnit · HTML · Markdown · GitHub"]
     end
 
-    subgraph redis[Redis Streams]
+    subgraph redis["Redis Streams"]
         Tasks[["orx:tasks<br/>orx:tasks:&lt;tag&gt;"]]
         Results[["orx:results:&lt;run&gt;"]]
         Delayed[("orx:delayed<br/>retries")]
         HB[("orx:hb:&lt;worker&gt;<br/>heartbeats")]
     end
 
-    subgraph workers[Workers · Linux / Windows / macOS]
+    subgraph workers["Workers · Linux / Windows / macOS"]
         W1["worker (linux)"]
         W2["worker (windows, directml)"]
         Child["child process per task<br/>shell · pytest · http_check · onnx_benchmark"]
     end
 
-    subgraph storage[Storage]
+    subgraph storage["Storage"]
         PG[("PostgreSQL / SQLite<br/>runs · tasks · benchmarks")]
         Mongo[("MongoDB<br/>attempts · logs")]
     end

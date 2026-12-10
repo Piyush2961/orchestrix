@@ -1,0 +1,25 @@
+# Phase 3 demo: 20 tasks split across workers; one task hangs and is killed at its timeout.
+#
+#   terminal 1: uv run orx worker --id w1
+#   terminal 2: uv run orx worker --id w2
+#   terminal 3: uv run orx run examples/suites/distributed_demo.yaml
+#
+# Expect 19 passed (split between w1 and w2) and 1 timeout after ~3 s. Exit code 1 because
+# of the timeout -- that is the point of the demo.
+name: distributed_demo
+sharding: by_task
+defaults:
+  timeout_s: 30
+  max_retries: 0
+
+tasks:
+  - plugin: shell
+    params:
+      command: ["python", "-c", "import time, os; time.sleep(0.5); print('pid', os.getpid())"]
+    repeat: 19
+
+  - plugin: shell
+    timeout_s: 3
+    params:
+      # Hangs forever (a grandchild sleeps too); must be killed at timeout_s.
+      command: ["python", "-c", "import subprocess, sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(3600)'])"]

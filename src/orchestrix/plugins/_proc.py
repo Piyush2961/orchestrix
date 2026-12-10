@@ -33,12 +33,7 @@ def run_command(
     timeout: float | None = None,
 ) -> CommandResult:
     full_env = {**os.environ, **env} if env else None
-    kwargs: dict[str, object] = {}
-    if sys.platform == "win32":  # literal check so mypy knows the Windows-only constant
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-
+    kwargs = new_group_kwargs()
     proc = subprocess.Popen(  # running user-specified commands is the point
         args,
         shell=shell,
@@ -66,22 +61,36 @@ def run_command(
 
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
-    # On POSIX we kill the group even if the direct child already exited: grandchildren in the
-    # same session may still be alive and holding the output pipe.
+    kill_process_tree(proc.pid, alive=proc.poll() is None)
+    if proc.poll() is None:
+        proc.kill()
+
+
+def kill_process_tree(pid: int, *, alive: bool = True) -> None:
+    """Kill ``pid`` and all its descendants. ``pid`` must lead its own group/session.
+
+    On POSIX we kill the group even if the leader already exited (``alive=False``):
+    grandchildren in the same session may still be running and holding the output pipe.
+    """
     try:
         if sys.platform == "win32":
-            if proc.poll() is None:
+            if alive:
                 subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
                     capture_output=True,
                     check=False,
                 )
         else:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
-    if proc.poll() is None:
-        proc.kill()
+
+
+def new_group_kwargs() -> dict[str, object]:
+    """Popen kwargs that start the child as leader of a new process group/session."""
+    if sys.platform == "win32":  # literal check so mypy knows the Windows-only constant
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
 
 
 def _decode(data: bytes | None) -> str:

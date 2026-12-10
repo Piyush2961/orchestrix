@@ -238,3 +238,19 @@ def test_parse_junit_handles_testsuites_root(tmp_path: Path) -> None:
     m = parse_junit(p)
     assert (m["tests"], m["failures"], m["errors"], m["skipped"], m["passed"]) == (5, 1, 1, 1, 2)
     assert m["duration_s"] == pytest.approx(0.75)
+
+
+class TestRegistryExtraPaths:
+    def test_loads_module_class_paths(self) -> None:
+        from tests.support.plugins import EXTRA_PLUGINS
+
+        reg = PluginRegistry.from_entry_points(extra=EXTRA_PLUGINS)
+        assert {"test_hang", "test_pid", "shell"} <= set(reg.names())
+        assert reg.load_errors == {}
+
+    @pytest.mark.parametrize("path", ["no_colon", "nonexistent.module:X", "os:path", "os:"])
+    def test_bad_paths_are_recorded_not_raised(self, path: str) -> None:
+        reg = PluginRegistry()
+        reg.load_paths([path])
+        assert path in reg.load_errors
+        assert reg.names() == []

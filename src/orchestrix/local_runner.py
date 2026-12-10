@@ -2,7 +2,7 @@
 
 Useful for developing plugins and for running small suites on one machine. Tasks run in a
 thread pool (plugins spend their time waiting on subprocesses, so threads are enough).
-Distributed execution with real process isolation arrives with the worker in Phase 3.
+For real process isolation and multiple machines, use the distributed worker (``orx worker``).
 """
 
 from __future__ import annotations
@@ -16,8 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from orchestrix.models import RunStatus, Suite, TaskResult, TaskSpec
-from orchestrix.plugins.base import PluginContext
-from orchestrix.plugins.registry import PluginRegistry, UnknownPluginError
+from orchestrix.plugins.registry import PluginRegistry
 
 ResultCallback = Callable[[TaskSpec, TaskResult], None]
 
@@ -90,19 +89,4 @@ class LocalRunner:
             spec = spec.next_attempt()
 
     def _run_once(self, spec: TaskSpec) -> TaskResult:
-        ctx = PluginContext.for_task(spec, self.worker_id, self.workdir)
-        try:
-            plugin = self.registry.create(spec.plugin, ctx)
-        except UnknownPluginError as exc:
-            now = datetime.now(UTC)
-            return TaskResult(
-                task_id=spec.task_id,
-                run_id=spec.run_id,
-                status="error",
-                started_at=now,
-                finished_at=now,
-                worker_id=self.worker_id,
-                attempt=spec.attempt,
-                error=str(exc),
-            )
-        return plugin.execute(spec.params)
+        return self.registry.execute(spec, worker_id=self.worker_id, workdir=self.workdir)

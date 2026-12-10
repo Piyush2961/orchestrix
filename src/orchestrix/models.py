@@ -82,6 +82,31 @@ class TaskResult(BaseModel):
     def is_retryable(self) -> bool:
         return self.status in RETRYABLE_STATUSES
 
+    @classmethod
+    def for_spec(
+        cls,
+        spec: TaskSpec,
+        *,
+        status: TaskStatus,
+        worker_id: str,
+        error: str | None = None,
+        started_at: datetime | None = None,
+        stdout_tail: str = "",
+    ) -> TaskResult:
+        """Build a result for ``spec`` without running a plugin (errors, kills, timeouts)."""
+        now = datetime.now(UTC)
+        return cls(
+            task_id=spec.task_id,
+            run_id=spec.run_id,
+            status=status,
+            started_at=started_at or now,
+            finished_at=now,
+            worker_id=worker_id,
+            attempt=spec.attempt,
+            error=error,
+            stdout_tail=stdout_tail,
+        )
+
 
 class RunStatus(BaseModel):
     """Aggregated progress of a run."""

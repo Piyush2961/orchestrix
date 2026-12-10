@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import signal
@@ -56,6 +57,25 @@ app.add_typer(history_app, name="history")
 app.add_typer(db_app, name="db")
 console = Console()
 err_console = Console(stderr=True)
+
+
+def utf8_streams() -> None:
+    """Make stdout/stderr UTF-8 (unencodable characters replaced, never raised).
+
+    Windows pipes and redirected output default to the ANSI code page (cp1252), which can't
+    encode Rich's spinners or status glyphs: without this, `orx run > log.txt` crashes there.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            encoding = (stream.encoding or "").lower().replace("-", "").replace("_", "")
+            if encoding != "utf8":
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+@app.callback()
+def _main() -> None:
+    utf8_streams()
+
 
 STATE_STYLE = {
     "pending": "dim",

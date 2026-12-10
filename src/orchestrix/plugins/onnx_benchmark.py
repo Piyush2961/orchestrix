@@ -259,7 +259,17 @@ class OnnxBenchmarkPlugin(BasePlugin[OnnxBenchmarkParams]):
             opts.enable_mem_pattern = False
             opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         opts.log_severity_level = 3  # errors only: keep the task output readable
-        return ort.InferenceSession(str(model), sess_options=opts, providers=providers)
+        session = ort.InferenceSession(str(model), sess_options=opts, providers=providers)
+        # A provider can be installed yet unusable (DirectML without a DirectX 12 device, CUDA
+        # without a driver); ORT then quietly runs on the next one. That isn't a benchmark of
+        # what was asked for.
+        used = session.get_providers()[0]
+        if used != requested[0] and not params.allow_fallback:
+            raise ProviderUnavailableError(
+                f"{requested[0]} failed to initialise on this worker (no compatible device?); "
+                f"onnxruntime fell back to {used}. Set allow_fallback: true to run anyway."
+            )
+        return session
 
     def _inputs(
         self,

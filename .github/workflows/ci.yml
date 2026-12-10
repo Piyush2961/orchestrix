@@ -101,7 +101,7 @@ jobs:
       - name: ONNX benchmarks (CPU + DirectML), in-process
         shell: bash
         run: |
-          uv run orx run examples/suites/onnx_benchmark.yaml --local -v \
+          uv run orx run examples/suites/windows_ci.yaml --local -v \
             --junit reports/onnx-junit.xml --html reports/onnx.html --markdown "$GITHUB_STEP_SUMMARY"
       - name: Start Redis (Memurai, Redis-compatible for Windows)
         run: choco install memurai-developer -y --no-progress
@@ -113,7 +113,7 @@ jobs:
           for i in $(seq 60); do curl -sf localhost:8000/health && break; sleep 1; done
           for i in $(seq 60); do uv run orx workers | grep -q win-1 && break; sleep 1; done
           uv run orx workers
-          uv run orx run examples/suites/onnx_benchmark.yaml -v --junit reports/onnx-distributed.xml
+          uv run orx run examples/suites/windows_ci.yaml -v --junit reports/onnx-distributed.xml
           uv run orx history bench tiny_cnn
       - uses: actions/upload-artifact@v4
         if: always()

@@ -1,0 +1,34 @@
+# What the GitHub Actions Windows job runs (hosted runners have no GPU).
+#
+# DirectML is installed there but has no DirectX 12 device, so the DirectML task sets
+# allow_fallback and its result is labelled with the provider that really ran
+# (`provider: cpu` on a hosted runner, `provider: directml` on a machine with a GPU).
+# For a strict DirectML benchmark use onnx_benchmark.yaml, which errors instead of falling back.
+name: windows-ci
+sharding: by_tag
+defaults: { timeout_s: 600, max_retries: 0 }
+tasks:
+  - name: tiny_cnn-cpu
+    plugin: onnx_benchmark
+    params:
+      model_path: examples/models/tiny_cnn.onnx
+      providers: [cpu]
+      iterations: 100
+      batch_sizes: [1, 4, 8]
+      max_p95_ms: 500
+
+  - name: tiny_cnn-directml
+    plugin: onnx_benchmark
+    tags: [windows]
+    params:
+      model_path: examples/models/tiny_cnn.onnx
+      providers: [directml, cpu]
+      allow_fallback: true
+      iterations: 100
+      batch_sizes: [1, 4, 8]
+      max_p95_ms: 500
+
+  - name: windows-shell
+    plugin: shell
+    tags: [windows]
+    params: { command: ["python", "-c", "import platform; print(platform.platform())"] }

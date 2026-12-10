@@ -79,3 +79,21 @@ def test_local_run_writes_junit_and_html(tmp_path: Path) -> None:
     assert 'name="local-reports"' in xml and 'tests="2" failures="1"' in xml
     assert '<testcase classname="local-reports.shell" name="bad"' in xml
     assert "bad" in page.read_text(encoding="utf-8")
+
+
+def test_utf8_streams_survive_a_cp1252_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows pipes default to cp1252, which can't encode spinners or check marks."""
+    import io
+    import sys
+
+    from orchestrix.cli import utf8_streams
+
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", stream)
+    utf8_streams()
+    print("⠹ ✅", end="", file=stream)
+    stream.flush()
+    assert raw.getvalue().decode("utf-8") == "⠹ ✅"

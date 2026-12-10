@@ -226,3 +226,33 @@ def test_without_onnxruntime(monkeypatch: pytest.MonkeyPatch) -> None:
     r = run({"model_path": str(TINY_CNN)})
     assert r.status == "error"
     assert "pip install 'orchestrix[onnx]'" in (r.error or "")
+
+
+def test_provider_that_fails_to_initialise_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DirectML installed but no usable GPU: ORT silently falls back to CPU. Don't pass that off."""
+    import onnxruntime as ort
+
+    real_session = ort.InferenceSession
+
+    def no_device_session(path: str, sess_options: Any = None, providers: Any = None) -> Any:
+        return real_session(path, sess_options=sess_options, providers=["CPUExecutionProvider"])
+
+    monkeypatch.setattr(
+        ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"]
+    )
+    monkeypatch.setattr(ort, "InferenceSession", no_device_session)
+
+    r = run({"model_path": str(TINY_CNN), "providers": ["directml", "cpu"], "iterations": 2})
+    assert r.status == "error"
+    assert r.error is not None and "DmlExecutionProvider failed to initialise" in r.error
+
+    fallback = run(
+        {
+            "model_path": str(TINY_CNN),
+            "providers": ["directml"],
+            "allow_fallback": True,
+            "iterations": 2,
+        }
+    )
+    assert fallback.status == "passed", fallback.error
+    assert fallback.labels["provider"] == "cpu"

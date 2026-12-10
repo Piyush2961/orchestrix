@@ -144,7 +144,7 @@ class TestSuite:
         with pytest.raises(ValidationError):
             Suite.model_validate({"name": "s", "sharding": "random", "tasks": [{"plugin": "x"}]})
 
-    @pytest.mark.parametrize("filename", ["smoke.yaml", "onnx_benchmark.yaml"])
+    @pytest.mark.parametrize("filename", sorted(p.name for p in EXAMPLES.glob("*.yaml")))
     def test_example_suites_load(self, filename: str) -> None:
         suite = Suite.from_yaml(EXAMPLES / filename)
         assert suite.tasks

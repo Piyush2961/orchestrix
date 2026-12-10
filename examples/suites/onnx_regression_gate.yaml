@@ -1,0 +1,12 @@
+# The regression gate failing on purpose: a p95 budget no machine can meet.
+# `orx run examples/suites/onnx_regression_gate.yaml --local` exits 1, and the task reports
+# "p95 regression: batch 1: p95 1.4 ms > max 0.01 ms".
+name: onnx-regression-gate
+defaults: { timeout_s: 300, max_retries: 0 }
+tasks:
+  - name: within-budget
+    plugin: onnx_benchmark
+    params: { model_path: examples/models/tiny_cnn.onnx, iterations: 50, max_p95_ms: 1000 }
+  - name: over-budget
+    plugin: onnx_benchmark
+    params: { model_path: examples/models/tiny_cnn.onnx, iterations: 50, max_p95_ms: 0.01 }

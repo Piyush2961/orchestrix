@@ -4,16 +4,17 @@ Distributed, plugin-based Python automation framework: splits automation jobs (t
 ONNX Runtime benchmarks) across worker machines, runs them in parallel with retries and timeouts,
 stores results in MongoDB and SQL, and publishes reports to Jenkins and GitHub.
 
-> Status: **Phase 7**: JUnit XML, HTML, Markdown and GitHub (commit status + PR comment)
-> reporters driven by run events, on top of the Phase 6 MongoDB/SQL storage, the Phase 5
-> controller and CLI, Phase 4 fault tolerance, Phase 3 Redis Streams workers and the Phase 2
-> plugin system.
+> Status: **Phase 8**: ONNX Runtime benchmark plugin (CPU, DirectML, CUDA, CoreML, ...) with
+> a p95 regression gate, `http_check` plugin and Windows/DirectML workers, on top of the
+> Phase 7 reporters, Phase 6 MongoDB/SQL storage, the Phase 5 controller and CLI, Phase 4 fault
+> tolerance, Phase 3 Redis Streams workers and the Phase 2 plugin system.
 
 ## Quickstart
 
 ```bash
 uv sync
 uv run orx plugins                                       # list installed plugins
+uv run orx info                                          # OS, CPU, ONNX Runtime providers
 uv run orx validate examples/suites/smoke.yaml           # check suite + plugin params
 uv run orx run examples/suites/smoke.yaml --local -j 4   # run in-process, 4 at a time
 uv run pytest && uv run mypy && uv run ruff check .
@@ -230,9 +231,65 @@ my_plugin = "my_pkg.plugins:MyPlugin"
 |---|---|---|
 | `shell` | `command` (string → system shell, list → exec), `cwd`, `env`, `expect_exit_code` | exit code matches |
 | `pytest` | `path`, `markers` (`-m`), `keyword` (`-k`), `cwd`, `python`, `extra_args` | pytest exits 0 (exit 5 = no tests → `skipped`) |
+| `http_check` | `url`, `method`, `headers`, `json`/`body`, `expect_status` (code or list), `expect_text`, `expect_json` (subset match), `max_latency_ms`, `timeout_s` | every expectation holds (connection errors are `error`, so they're retried) |
+| `onnx_benchmark` | `model_path`, `providers`, `batch_sizes`, `warmup`, `iterations`, `max_p95_ms`, `allow_fallback`, `input_shapes`, `intra_op_threads`, `graph_optimization`, `seed` | every batch size's p95 is within `max_p95_ms` (below) |
 
 Timeouts kill the **whole process tree** (process group on POSIX, `taskkill /T` on Windows), so a
 command that spawned children can't hang the runner.
+
+## ONNX Runtime benchmarks
+
+```bash
+uv run orx run examples/suites/onnx_regression_gate.yaml --local   # exits 1: the gate trips
+uv run orx run examples/suites/onnx_benchmark.yaml --local          # CPU (+ DirectML on Windows)
+uv run orx history bench tiny_cnn --provider cpu                    # trend, from SQL
+```
+
+`onnx_benchmark` loads a model with `onnxruntime.InferenceSession`, makes random inputs that
+match `session.get_inputs()` (the first dimension is the batch; other symbolic dimensions come
+from `input_shapes` or default to 1), runs `warmup` untimed inferences (lazy initialisation,
+kernel selection, caches), then times `iterations` runs per batch size with
+`time.perf_counter_ns()`.
+
+- **Metrics:** `p50_ms`, `p95_ms`, `p99_ms`, `mean_ms`, `min_ms`, `max_ms`, `throughput_ips`;
+  prefixed `bs<N>.` when several batch sizes are measured. Percentiles, not just the mean,
+  because tail latency is what regresses first.
+- **Labels:** `model`, `provider` (what actually ran: `cpu`, `directml`, `cuda`, …),
+  `execution_provider`, `onnxruntime`, `device`, `os`, `cpu`. SQL storage turns each batch size
+  into a `benchmarks` row, so `orx history bench` can show "p95 of tiny_cnn on DirectML over
+  the last 30 runs".
+- **Regression gate:** with `max_p95_ms`, the task **fails** when any batch size's p95 is over
+  budget; the numbers are still recorded.
+- **Execution providers:** names (`DmlExecutionProvider`) or aliases (`cpu`, `directml`,
+  `cuda`, `coreml`, `qnn`, `openvino`). The first is the one being measured: if it isn't
+  available the task **errors** rather than quietly timing the CPU, unless `allow_fallback`.
+  Providers after the first are ONNX Runtime's per-operator fallback. DirectML sessions get
+  the settings it requires (no memory pattern, sequential execution).
+- **Dependencies:** the `onnx` extra (`pip install 'orchestrix[onnx]'`) installs NumPy and
+  `onnxruntime`, or `onnxruntime-directml` on Windows. Workers without it still run every other
+  plugin; an ONNX task there errors with that hint.
+
+`examples/models/tiny_cnn.onnx` (370 KiB, a 3-block CNN over 3×224×224 images with a dynamic
+batch) is generated reproducibly by `examples/models/make_model.py`. Models from the ONNX Model
+Zoo (SqueezeNet, ResNet, MobileNet) work the same way.
+
+### Windows worker (DirectML)
+
+DirectML is ONNX Runtime's DirectX 12 backend: any DX12 GPU (NVIDIA, AMD, Intel, Qualcomm) on
+Windows, the same layer Windows ML is built on. On the Windows machine, from a clone of this
+repo:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows-worker.ps1 -RedisUrl redis://<controller-host>:6379/0
+```
+
+It installs uv if needed, runs `uv sync --extra onnx`, prints `orx info` (OS, CPU, ONNX
+Runtime version and providers), then starts `orx worker --auto-tags`. Auto-tags add the OS
+(`windows`/`linux`/`macos`) and each local accelerator ONNX Runtime offers (`directml`, `cuda`,
+`coreml`, …), so with `sharding: by_tag` a task tagged `windows` or `directml` only goes to
+machines that can run it, while untagged tasks go to every worker. The worker itself is
+cross-platform: child processes via `asyncio.create_subprocess_exec` (Proactor loop),
+`taskkill /T` for timeouts, Ctrl+C for shutdown.
 
 ## Configuration
 

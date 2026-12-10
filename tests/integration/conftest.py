@@ -262,13 +262,13 @@ def controller(spawn_controller: Callable[[], subprocess.Popen[bytes]]) -> subpr
 @pytest.fixture
 def spawn_worker(
     worker_env: dict[str, str],
-) -> Iterator[Callable[[str], subprocess.Popen[bytes]]]:
-    """Start ``python -m orchestrix worker --id <id>``; all are stopped at teardown."""
+) -> Iterator[Callable[..., subprocess.Popen[bytes]]]:
+    """Start ``python -m orchestrix worker --id <id> [args]``; all are stopped at teardown."""
     procs: list[subprocess.Popen[bytes]] = []
 
-    def spawn(worker_id: str) -> subprocess.Popen[bytes]:
+    def spawn(worker_id: str, *args: str) -> subprocess.Popen[bytes]:
         p = subprocess.Popen(
-            [sys.executable, "-m", "orchestrix", "worker", "--id", worker_id],
+            [sys.executable, "-m", "orchestrix", "worker", "--id", worker_id, *args],
             cwd=ROOT,
             env=worker_env,
             stdout=subprocess.PIPE,

@@ -26,6 +26,12 @@ def summarise_metrics(metrics: dict[str, float]) -> str:
         return ", ".join(
             f"{k} {format_metric(metrics[k])}" for k in ("p50_ms", "p95_ms") if k in metrics
         )
+    per_batch = [k for k in metrics if k.startswith("bs") and k.endswith(".p95_ms")]
+    if per_batch:  # several batch sizes: bs1.p95_ms, bs8.p95_ms, ...
+        return ", ".join(
+            f"{k.removesuffix('.p95_ms')} p95 {format_metric(metrics[k])} ms"
+            for k in sorted(per_batch, key=lambda k: int(k[2:].split(".")[0]))
+        )
     return ""
 
 

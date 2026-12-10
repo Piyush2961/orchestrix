@@ -22,6 +22,14 @@ dependencies = [
     "jinja2>=3.1",
 ]
 
+[project.optional-dependencies]
+# The ONNX Runtime benchmark plugin. On Windows this pulls the DirectML build (GPU via DirectX 12).
+onnx = [
+    "numpy>=1.26",
+    "onnxruntime>=1.20; sys_platform != 'win32'",
+    "onnxruntime-directml>=1.20; sys_platform == 'win32'",
+]
+
 [project.scripts]
 orx = "orchestrix.cli:app"
 
@@ -29,6 +37,8 @@ orx = "orchestrix.cli:app"
 [project.entry-points."orchestrix.plugins"]
 shell = "orchestrix.plugins.shell:ShellPlugin"
 pytest = "orchestrix.plugins.pytest_plugin:PytestPlugin"
+http_check = "orchestrix.plugins.http_check:HttpCheckPlugin"
+onnx_benchmark = "orchestrix.plugins.onnx_benchmark:OnnxBenchmarkPlugin"
 
 [dependency-groups]
 dev = [
@@ -39,6 +49,8 @@ dev = [
     "types-pyyaml>=6.0",
     "pre-commit>=3.7",
     "testcontainers[mongodb,postgres,redis]>=4.7",
+    "orchestrix[onnx]",
+    "onnx>=1.17",  # builds the example model (examples/models/make_model.py)
 ]
 
 [build-system]
@@ -61,6 +73,10 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["onnxruntime", "onnxruntime.*", "onnx", "onnx.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["asyncpg", "asyncpg.*"]  # no type stubs; only the test fixtures call it directly

@@ -135,6 +135,32 @@ def version() -> None:
 
 
 @app.command()
+def info() -> None:
+    """What this machine offers a worker: OS, CPU, Python, ONNX Runtime and its providers."""
+    import platform
+
+    from orchestrix.plugins.onnx_benchmark import short_provider_name, system_labels
+
+    table = Table(show_header=False, box=None)
+    for key, value in system_labels().items():
+        table.add_row(key, value)
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        table.add_row(
+            "onnxruntime", "[yellow]not installed[/yellow] (pip install 'orchestrix[onnx]')"
+        )
+    else:
+        providers = ort.get_available_providers()
+        table.add_row("onnxruntime", f"{ort.__version__} ({ort.get_device()})")
+        table.add_row("providers", ", ".join(f"{short_provider_name(p)} ({p})" for p in providers))
+        if platform.system() == "Windows" and "DmlExecutionProvider" not in providers:
+            table.add_row("", "[yellow]no DirectML: install onnxruntime-directml[/yellow]")
+    table.add_row("orchestrix", __version__)
+    console.print(table)
+
+
+@app.command()
 def plugins() -> None:
     """List installed plugins."""
     registry = _registry()
@@ -573,6 +599,14 @@ def worker(
     concurrency: Annotated[
         int | None, typer.Option("--concurrency", "-c", min=1, help="Tasks run at once")
     ] = None,
+    auto_tags: Annotated[
+        bool,
+        typer.Option(
+            "--auto-tags",
+            help="Also tag by OS (windows/linux/macos) and ONNX Runtime accelerator "
+            "(directml, cuda, coreml, ...)",
+        ),
+    ] = False,
 ) -> None:
     """Start a worker that pulls tasks from Redis until Ctrl+C / SIGTERM."""
     logging.basicConfig(
@@ -581,11 +615,16 @@ def worker(
         handlers=[RichHandler(console=console, show_path=False)],
     )
     settings = Settings()
+    all_tags = list(tags or [])
+    if auto_tags:
+        from orchestrix.worker.capabilities import capability_tags
+
+        all_tags += [t for t in capability_tags() if t not in all_tags]
     asyncio.run(
         _run_worker(
             settings,
             worker_id or default_worker_id(),
-            tags or [],
+            all_tags,
             concurrency or settings.worker_concurrency,
         )
     )
